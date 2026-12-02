@@ -1366,6 +1366,31 @@ it('re-acquires a remounted model trigger when the first trigger fails to open t
   expect(await result).toBe(true);
 });
 
+it('does not act on a picker trigger replaced while reading its pre-action state', async () => {
+  vi.useFakeTimers();
+  const f = fixture(), win = page.window, doc = win.document;
+  const old = doc.querySelector('button')!;
+  const fresh = old.cloneNode(true) as HTMLButtonElement;
+  (fresh as any).__reactFiber$test = (old as any).__reactFiber$test;
+  const staleEnter = vi.fn(), freshEnter = vi.fn();
+  old.addEventListener('keydown', staleEnter);
+  const renderPanel = attachMockPickerPanel(doc, f, fresh);
+  fresh.addEventListener('keydown', event => { if (event.key === 'Enter') { freshEnter(); renderPanel(); } });
+  let replies = 0, replaced = false;
+  win.addEventListener('message', event => {
+    if (event.data?.source === 'clf-picker-reply' && ++replies === 4) {
+      old.replaceWith(fresh);
+      replaced = true;
+    }
+  });
+  const result = f.api.selectModelSettings('future-model', 'low');
+  await vi.runAllTimersAsync();
+  expect(replaced).toBe(true);
+  expect(await result).toBe(true);
+  expect(staleEnter).not.toHaveBeenCalled();
+  expect(freshEnter).toHaveBeenCalledTimes(1);
+});
+
 it('refuses fallback click when remounted trigger Enter changes native effort without a portal', async () => {
   vi.useFakeTimers();
   const f = fixture(), doc = page.window.document;

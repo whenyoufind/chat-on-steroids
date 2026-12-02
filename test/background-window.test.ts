@@ -255,7 +255,7 @@ function groupHarness(options: { tabs?: GTab[]; windows?: Win[]; lastFocused?: n
   }) as { createChatTab(url: string, background: boolean, active?: boolean): Promise<GTab>;
     reconcileBackgroundWindow(policy: object): Promise<boolean>; setBackgroundPlacement(value: unknown): boolean;
     acquireGeckoOpening(id: string, tab: GTab, current: (tab: GTab) => boolean): Promise<{ id: string; tab: number } | null>;
-    reconcileGeckoOpening(active: string[]): Promise<{ id: string; tab: number } | null> };
+    reconcileGeckoOpening(active: string[], options?: { statusStartedAt?: number; commandIds?: string[] }): Promise<{ id: string; tab: number } | null> };
   api.setBackgroundPlacement(options.placement ?? 'group');
   return { ...api, tabs, windows, groups, session, local, create, group, groupGet, groupUpdate, groupQuery, query, get, move, update,
     windowCreate, windowUpdate, lastFocused, getAll };
@@ -297,6 +297,15 @@ it('accepts Gecko reporting its minimized window as focused', async () => {
   app.windows.get(5)!.focused = true;
   expect(await app.reconcileGeckoOpening([])).toBeNull();
   expect(app.windowUpdate).toHaveBeenLastCalledWith(5, { state: 'minimized', focused: false });
+});
+it('does not retire a Gecko opening acquired after the app status request started', async () => {
+  const app = geckoOpeningFixture();
+  const statusStartedAt = Date.now();
+  await app.acquireGeckoOpening(openingId, app.tabs.get(3)!, app.owns);
+  expect(await app.reconcileGeckoOpening([], { statusStartedAt })).toMatchObject({ id: openingId });
+  expect(app.windows.get(5)!.state).toBe('normal');
+  expect(await app.reconcileGeckoOpening([], { statusStartedAt: Date.now() + 1 })).toBeNull();
+  expect(app.windows.get(5)!.state).toBe('minimized');
 });
 it.each(['focused', 'pinned', 'foreign', 'changed'] as const)('never acquires a Gecko opening after %s ownership changes', async mode => {
   const app = geckoOpeningFixture();

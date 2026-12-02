@@ -3649,7 +3649,21 @@ var CLF_DOM = (() => {
     // React can attach the picker owner without mutating the DOM. Keep asking MAIN
     // for fresh ownership proof while waiting, just as for the open picker state.
     const readyTrigger = () => wait(async () => { await read(); return trigger(); }, 15000, 250);
-    const key = (node, value) => { if (!node || !stillCurrent()) return false; node.focus(); node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true })); return true; };
+    // A Fiber reply is asynchronous. React may replace the button between the
+    // native read and its reply; neither its old selection nor the detached
+    // button can authorize a key on the replacement. Read both again together.
+    const triggerSnapshot = () => wait(async () => {
+      const button = trigger();
+      const selection = await read();
+      return button?.isConnected && trigger() === button ? { button, selection } : null;
+    }, 15000, 250);
+    const key = (node, value) => {
+      if (!node?.isConnected || !stillCurrent()) return false;
+      node.focus();
+      if (!node.isConnected || !stillCurrent()) return false;
+      node.dispatchEvent(new KeyboardEvent('keydown', { key: value, code: value, bubbles: true, cancelable: true }));
+      return true;
+    };
     // The trigger can accept an open action before the native portal mounts.
     // In a hidden Gecko tab those renders can be seconds apart. A second
     // toggle would close the pending menu, not retry an ignored event.
@@ -3689,9 +3703,10 @@ var CLF_DOM = (() => {
         // A retained exit-animation node is not an open native menu.
         if (!openPicker()) {
           progress('open');
-          const button = await readyTrigger();
-          const beforeEnter = await read();
-          if (!stillCurrent()) return null;
+          if (!await readyTrigger()) return null;
+          const opening = await triggerSnapshot();
+          if (!opening || !stillCurrent()) return null;
+          const { button, selection: beforeEnter } = opening;
           // A cold page may have exposed the requested pair while waiting for
           // native ownership. Avoid opening a focus trap merely to prove it.
           if (!document.querySelector(PICKER) && !pickerTriggerExpanded() && beforeEnter && acceptClosedState(beforeEnter)) return beforeEnter;
@@ -3704,11 +3719,12 @@ var CLF_DOM = (() => {
             if (!stillCurrent()) return null;
             // A cold or background button may remount during hydration or ignore synthetic Enter
             // without window focus; re-acquire the trigger and fall back once before failing.
-            const retryButton = await readyTrigger();
-            if (!retryButton) return null;
+            if (!await readyTrigger()) return null;
             // A native Enter can change effort without mounting the menu.
             // Do not toggle a changed selection again with a fallback Enter/click.
-            const afterEnter = await read();
+            const retry = await triggerSnapshot();
+            if (!retry || !stillCurrent()) return null;
+            const { button: retryButton, selection: afterEnter } = retry;
             const selectedAfter = afterEnter?.choices.find(choice => choice.bucket === afterEnter.currentBucket);
             const changedSelection = selectedBefore && selectedAfter &&
               (beforeEnter.version !== afterEnter.version || selectedBefore.id !== selectedAfter.id ||
