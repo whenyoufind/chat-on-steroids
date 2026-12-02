@@ -774,6 +774,18 @@ function adoptCurrentGoalPrompt(config: Config): Config {
 
 let configPath = '';
 let current: Config = defaultConfig();
+// The standalone fork treats delegated work as part of the prime's task. Keep
+// the legacy settings readable, but don't let an imported desktop preference or
+// a later settings update silently turn off that lifecycle in Headless.
+let requireHeadlessWorkerCompletion = false;
+function workerCompletionPolicy(config: Config): Config {
+  if (!requireHeadlessWorkerCompletion || (config.multiAgent.waitForSubAgents && config.multiAgent.wakePrimeOnWorkerFinish)) return config;
+  return { ...config, multiAgent: { ...config.multiAgent, waitForSubAgents: true, wakePrimeOnWorkerFinish: true } };
+}
+export function enableHeadlessWorkerCompletion(): void {
+  requireHeadlessWorkerCompletion = true;
+  current = workerCompletionPolicy(current);
+}
 // This run started from conservativeRecoveryConfig. Setup says so beside its access choice, because
 // read-only with no reason given reads as a broken app. Lasts until read-only is switched off.
 let recovered = false;
@@ -886,6 +898,7 @@ export async function loadConfig(): Promise<Config> {
       current = { ...defaultConfig(), ui: { ...defaultConfig().ui, lastSeenVersion: APP_VERSION } };
     }
   }
+  current = workerCompletionPolicy(current);
   return current;
 }
 
@@ -1015,7 +1028,7 @@ export function updateConfig(
   const operation = mutationQueue.then(async () => {
     const previous = current;
     // Validate before reserving external resources. The optional publisher owns their rollback.
-    const proposed = configSchema.parse(await update(previous));
+    const proposed = workerCompletionPolicy(configSchema.parse(await update(previous)));
     const persist = () => persistConfig(proposed);
     const next = await (publish ? publish(proposed, previous, persist) : persist());
     // Keep dependent durable retirement inside the same settings transaction;

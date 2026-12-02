@@ -507,6 +507,20 @@ it('counts a chat as working only while it really works, as the sidebar does', (
   expect(statusChatsFrom([{ ...base, lastToolCallAt: now - 1_000 }], live, now)).toEqual([expect.objectContaining({ working: true })]);
 });
 
+it('shows a settled prime waiting for its own workers, but not a stopped or dismissed chat', () => {
+  const now = Date.now();
+  const base = { id: 'prime', title: 'Prime', conversationId: 'prime-chat', origin: null, activeTurnId: null,
+    lastTurnOutcome: 'completed', lastTurnEndAt: now - 1000 } as unknown as Parameters<typeof statusChatsFrom>[0][number];
+  const lookups = { goal: () => null, card: () => null, activityExpiresAt: () => null, waitingForWorkers: () => true };
+  const rows = statusChatsFrom([base, { ...base, id: 'stopped', lastTurnOutcome: 'stopped' },
+    { ...base, id: 'dismissed', browserRecoveryDismissedAt: now }], lookups, now);
+  expect(rows[0]).toMatchObject({ working: true, waitingForWorkers: true });
+  expect(rows[0]?.completedEnd).toBeUndefined();
+  expect(rows[1]?.waitingForWorkers).toBeUndefined();
+  expect(rows[2]?.waitingForWorkers).toBeUndefined();
+  expect(telegramStatus([rows[0]!], true, source => source)).toContain('Waiting for workers');
+});
+
 // Live test 2026-11-07: /pause asked "Several chats could be meant" with one Loop chat running and
 // seven idle old Goal/Loop chats. A bare command means the running chats first.
 it('lets a bare /pause mean the running Goal or Loop chat, and idle ones only when none runs', async () => {
@@ -523,7 +537,7 @@ it('lets a bare /pause mean the running Goal or Loop chat, and idle ones only wh
 it('keeps workers and helpers out of every bare Telegram command, and counts a held turn as running for /stop', async () => {
   const { telegramTargets } = await import('../src/main/telegram-app.js');
   const chat = (sessionId: string, patch: Record<string, unknown> = {}) => ({ sessionId, title: sessionId, working: false, approval: false, automation: null, own: true, held: false, ...patch });
-  const chats = [chat('mine', { working: true }), chat('worker', { working: true, own: false }), chat('held', { held: true }), chat('idle')];
+  const chats = [chat('mine', { working: true }), chat('worker', { working: true, own: false }), chat('held', { held: true }), chat('idle'), chat('waiting-prime', { working: true, waitingForWorkers: true })];
   expect(telegramTargets('stop', chats as never, new Set())).toEqual([{ sessionId: 'mine' }, { sessionId: 'held' }]);
   const looped = [chat('loop', { automation: 'Loop', working: true }), chat('worker-loop', { automation: 'Loop', working: true, own: false })];
   expect(telegramTargets('pause', looped as never, new Set())).toEqual([{ sessionId: 'loop' }]);

@@ -822,9 +822,10 @@ function allFamilies(): Family[] {
 /** Read-only projection of broker-authored completion wake tickets, including parked families. */
 export function pendingPrimeCompletionWakes(conversationId: string, includeQueued = false): string[] {
   if (!getConfig().multiAgent.enabled || getConfig().multiAgent.wakePrimeOnWorkerFinish !== true) return [];
+  const mandatoryWait = getConfig().multiAgent.waitForSubAgents === true;
   return [...new Set(allFamilies().filter(owner => owner.primeConversationId === conversationId)
     .flatMap(owner => owner.agents.get(PRIME_ID)?.queue ?? [])
-    .filter(message => message.ackedAt === null && message.offers === 0 && !unpublishedMessages.has(message) &&
+    .filter(message => message.ackedAt === null && (mandatoryWait || message.offers === 0) && !unpublishedMessages.has(message) &&
       (includeQueued || !message.completionWakeQueued) && typeof message.completionWakeId === 'string')
     .map(message => message.completionWakeId!))];
 }
@@ -1633,7 +1634,11 @@ function globalFreeWorkerSlots(): number {
  * the user through the same `goalWaitFor` reason.
  */
 export function waitingForSubAgents(conversationId: string | null | undefined): boolean {
-  const working = workingWorkers(runForConversation(conversationId));
+  if (!conversationId || !getConfig().multiAgent.enabled) return false;
+  // A worker is not the owner of its siblings. Include in-flight reservations:
+  // the prime already owes these jobs even before spawn's publication barrier.
+  const working = [...runs.values()].filter(run => run.primeConversationId === conversationId)
+    .flatMap(run => [...run.agents.values()].filter(agent => agent.info.role === 'worker' && occupiesSlot(agent.info.state)));
   // The Goal step reviewer (#1832) holds by itself, whatever the setting, but only within its own limit.
   if (working.some(agent => reviewerHolding(agent))) return true;
   return getConfig().multiAgent.waitForSubAgents === true && working.some(agent => agent.info.reviewer !== true);
@@ -2527,6 +2532,15 @@ function newMessage(from: string, to: string, text: string): AgentMessage {
   };
 }
 
+/** A terminal or uncertain-stop report is also a durable invitation to collect
+ * the outcome. It is not a claim that the worker's task succeeded. */
+function workerCompletionReport(agent: Agent, text: string): AgentMessage {
+  const report = newMessage(agent.info.id, PRIME_ID, text);
+  if (agent.info.reviewer !== true && getConfig().multiAgent.wakePrimeOnWorkerFinish === true)
+    report.completionWakeId = randomUUID();
+  return report;
+}
+
 /**
  * Sends a message from the caller — whoever the broker says that is — to `toId`.
  *
@@ -3267,13 +3281,10 @@ function planFinish(agent: Agent, result: string): { info: AgentInfo; report: Ag
     : `
 (${agent.info.id} sleeping; ${slots}Reuse first: agents action=message to="${agent.info.id}". ` +
       'Spawn only when no sleeping worker is suitable or more parallel capacity is needed.)';
-  const report = newMessage(
-    agent.info.id,
-    PRIME_ID,
+  const report = workerCompletionReport(
+    agent,
     `[${agent.info.id} ${terminal ? 'finished' : 'reported'}] ${info.result}${caveat}${capacity}`
   );
-  if (agent.info.reviewer !== true && getConfig().multiAgent.wakePrimeOnWorkerFinish === true)
-    report.completionWakeId = randomUUID();
   return { info, report };
 }
 
@@ -3516,9 +3527,8 @@ export function failAgent(
   if (!agent.info.revivable) agent.queue = [];
   recount(agent);
 
-  const report = newMessage(
-    id,
-    PRIME_ID,
+  const report = workerCompletionReport(
+    agent,
     note ??
       `[${id} failed] The worker did not start: ${agent.info.result}. It will not report. Continue that part of the ` +
         'work yourself. Resolve the reported startup problem before spawning a replacement; repeating the same failed startup opens more tabs without starting the work.'
@@ -3664,9 +3674,8 @@ function sleepAgent(agent: Agent, reason: string): FinishResult | null {
   agent.info.detachedAt = null;
   agent.info.revivable = !terminal;
   recount(agent);
-  const report = newMessage(
-    agent.info.id,
-    PRIME_ID,
+  const report = workerCompletionReport(
+    agent,
     terminal
       ? `[${agent.info.id} finished] ${reason} Its chat has also reached the context limit, so it cannot be woken ` +
         'again. Its worker slot is free; spawn a new worker if that work still matters.'
@@ -4071,9 +4080,8 @@ function finishStoppedWorkerAtCeiling(agent: Agent, reason: string, sleptAt = Da
           .map((message) => `“${message.text.slice(0, 180)}”`)
           .join(', ')}${neverOffered.length > 3 ? ', …' : ''}). Those instructions are no longer queued.`
       : '';
-  const report = newMessage(
-    agent.info.id,
-    PRIME_ID,
+  const report = workerCompletionReport(
+    agent,
     `[${agent.info.id} finished for good] ${reason} Its chat has reached the context limit, so it cannot be woken again.` +
       `${missed} Its worker slot is free; spawn a new worker for any remaining work.`
   );
@@ -4182,9 +4190,8 @@ export function failWorkerRevival(id: string, why: string, runId?: string, optio
     changed();
     return terminal;
   }
-  const report = newMessage(
-    id,
-    PRIME_ID,
+  const report = workerCompletionReport(
+    agent,
     `[${id} could not be woken] ${why} It is still asleep and still holds everything it knew. Any revival text ChatGPT ` +
       'accepted remains offered but was not proven read, so it will not be injected twice. Its slot is free again: try agents action=message to="' +
       id +
@@ -4613,9 +4620,8 @@ export function sleepSilentWorkers(
       agent.info.silenceRecoveryTurnId = recoveryTurnId;
       agent.info.silenceRecoveryRequestOriginMax = recoveryRequestOriginMax;
       recount(agent);
-      const report = newMessage(
-        agent.info.id,
-        PRIME_ID,
+      const report = workerCompletionReport(
+        agent,
         `[${agent.info.id} paused at context limit] No new activity was observed for three minutes, but its current turn has not durably finished. Its slot is free and no new work may be assigned to this chat. ` +
           (recoveryTurnId && recoveryRequestOriginMax !== null
             ? 'An exact late call already proven to belong to that same turn may resume it.'

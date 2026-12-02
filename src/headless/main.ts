@@ -10,7 +10,7 @@ import { parseArgs } from 'node:util';
 import { defaultProfile, acquireProfile } from './profile.js';
 import { initNodeSecrets } from './secret-storage.js';
 import { setNodeProfile } from './platform-adapter.js';
-import { initConfigPath, loadConfig, getConfig, saveConfig } from '../main/config.js';
+import { initConfigPath, loadConfig, getConfig, saveConfig, enableHeadlessWorkerCompletion } from '../main/config.js';
 import { initSecretsPath, setSecret, getSecret, storedSecretsUnreadable } from '../main/secrets.js';
 import { enableNodeWorkspaceSettings, initBrowserWorkspace } from '../main/browser-workspace.js';
 import { approveFolder, onApprovedFoldersChange } from '../main/approved-folders.js';
@@ -40,7 +40,7 @@ import { restoreManagedWorktrees } from '../main/worktrees/index.js';
 import { agentConversation, bindConversation, archiveWorkerAssignments, managedWorkerRecoveryIdentities,
   onWorkerFinished, onWorkerChatsRetired, onSwarmPersist, onSwarmPersistNow, onRetiredWorkersPersist,
   onRetiredWorkersPersistNow, restoreRetiredWorkers, restoreSwarm, snapshotSwarm, snapshotRetiredWorkers,
-  pauseSwarmForDisable, repairPrimeConversationAfterRecovery, primeFleetIn, reconcileAgentRequestOwners,
+  pauseSwarmForDisable, repairPrimeConversationAfterRecovery, primeFleetIn, reconcileAgentRequestOwners, waitingForSubAgents, pendingPrimeCompletionWakes,
   type SwarmSnapshot, type RetiredWorkersSnapshot } from '../main/agents.js';
 import { goalSwitchEnabledFor, restoreGoalObjectives, restoreGoalSwitches, restoreGoalOutcomes, restoreGoalReplies, restoreGoalHelperSize,
   GOAL_OBJECTIVES_STATE, GOAL_SWITCHES_STATE, GOAL_OUTCOMES_STATE, GOAL_REPLIES_STATE, GOAL_HELPER_SIZE_STATE,
@@ -180,7 +180,9 @@ async function startNodePhone(): Promise<() => void> {
   const turnNotifier = createTurnNotifier({ getSession,
     lastAnswer: async id => { const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'] });
       return answer?.kind === 'assistant_message' ? answer.message.text : null; },
-    enabled: () => false, focused: () => false, automated: goalSwitchEnabledFor, recentlyNotified: () => false, show: () => {},
+    enabled: () => false, focused: () => false,
+    automated: id => goalSwitchEnabledFor(id) || waitingForSubAgents(id) || pendingPrimeCompletionWakes(id).length > 0,
+    recentlyNotified: () => false, show: () => {},
     turnStartedAt: async id => { const [start] = await readRecentEvents(id, 1, { kinds: ['turn_start'] }); return start?.time ?? null; },
     phone: event => { void pushToPhone({ kind: 'finished', ...event }); }
   });
@@ -363,6 +365,7 @@ async function main(): Promise<void> {
     }
     await initNodeSecrets(owned.path, command === 'init' || command === 'activate-import');
     if (command === 'activate-import') { console.log('Imported profile keyring ready. Re-enter credentials privately.'); return; }
+    enableHeadlessWorkerCompletion();
     await loadConfig();
     if (command === 'init') {
       const config = getConfig();

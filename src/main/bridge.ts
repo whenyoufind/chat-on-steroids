@@ -3850,7 +3850,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (takesWork && supportsCompletionWake && getConfig().multiAgent.wakePrimeOnWorkerFinish === true) {
       for (const id of openSet) {
         const ids = pendingPrimeCompletionWakes(id);
-        if (!ids.length || chatIsWorking(id) || runningToolCalls(id) > 0 || stopRequestedFor(id) ||
+        if (!ids.length || waitingForSubAgents(id) || chatIsWorking(id) || runningToolCalls(id) > 0 || stopRequestedFor(id) ||
             stalledConversations.includes(id) || tunnelRouteSettling()) continue;
         try {
           const session = await findSessionByConversation(id, { requireUnique: true });
@@ -7289,7 +7289,22 @@ async function startBridgeOnce(epoch: number, prepared?: PreparedBridge): Promis
   // a still-live lease can sit forever with no timer to end it.
   rearmRetainedCommandDeadlines();
   dropSwarmChangeListener?.();
-  dropSwarmChangeListener = onSwarmChange(retireInactiveWorkerRecovery);
+  // A failure or a broker-owned sleep may release the last slot without a
+  // worker-finished callback. Wake the browser after the broker transition too.
+  let readyCompletionWakes = new Set<string>();
+  const refreshCompletionWakes = () => {
+    const next = new Set<string>();
+    for (const id of new Set([...browserChats.values()].flatMap(chats => [...chats]))) {
+      if (waitingForSubAgents(id)) continue;
+      for (const wake of pendingPrimeCompletionWakes(id)) next.add(wake);
+    }
+    if ([...next].some(id => !readyCompletionWakes.has(id))) wakeBrowserWork();
+    readyCompletionWakes = next;
+  };
+  dropSwarmChangeListener = onSwarmChange(() => {
+    retireInactiveWorkerRecovery();
+    refreshCompletionWakes();
+  });
   retireInactiveWorkerRecovery();
   dropGoalChangeListener?.();
   dropGoalChangeListener = onGoalChange((change) => {
@@ -10642,6 +10657,11 @@ async function browserTabPolicy(openConversations: Set<string>) {
   for (const row of cancelledDecisionClaims) note(row.conversationId, row.sendAuthorizedAt ?? row.offeredAt ?? row.createdAt);
   // An assignment may have woken its worker while the session/outbox reads yielded.
   for (const id of nonDiscardableAgentConversations()) protectedChats.add(id);
+  // A prime's native turn may already be idle, but its delegated task is not.
+  // Keep the exact open prime tab until all workers settle and its durable wake
+  // is filed; queued/browser outbox rows protect the subsequent delivery.
+  for (const id of openConversations)
+    if (waitingForSubAgents(id) || pendingPrimeCompletionWakes(id).length > 0) protectedChats.add(id);
   const blocked = [...managed].filter(isChatBlocked);
   for (const id of blocked) {
     protectedChats.delete(id);

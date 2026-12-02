@@ -84,7 +84,7 @@ export function createMobileMenu(deps: {
     const progress = await deps.backend.progress(row.sessionId).catch(() => ({ queued: 0 } as Awaited<ReturnType<MobileBackend['progress']>>));
     const name = title(chat, row);
     const state = !chat ? row.draft?.submitted ? t('Opening chat') : t('New chat — send your first task') :
-      chat.approval ? t('waits for your approval') : chat.working || chat.held ? t('working') : chat.paused ? t('Paused') : t('Idle');
+      chat.approval ? t('waits for your approval') : chat.waitingForWorkers ? 'Waiting for workers' : chat.working || chat.held ? t('working') : chat.paused ? t('Paused') : t('Idle');
     const lines = [chat ? name : t('New chat'), state + (chat?.automation ? ' · ' + chat.automation : ''),
       ...(progress.queued ? [t('Queued messages: {0}', [progress.queued])] : []),
       ...(progress.issue || (deps.details() && row.transcript?.issues?.length) ? [t('Delivery needs attention. Check the chat in CoS.')] : []),

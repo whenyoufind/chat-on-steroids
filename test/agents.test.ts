@@ -5175,6 +5175,8 @@ describe('waiting for a chat own sub-agents', () => {
     expect(bindConversation('worker-1', 'wait-worker-b', b.runId)).toBe(true);
     expect(waitingForSubAgents(PRIME_CHAT)).toBe(true);
     expect(waitingForSubAgents(primeB.conversationId!)).toBe(true);
+    expect(waitingForSubAgents('wait-worker-a')).toBe(false);
+    expect(waitingForSubAgents('wait-worker-b')).toBe(false);
     finishAgent({ conversationId: 'wait-worker-a' }, 'A done');
     expect(waitingForSubAgents(PRIME_CHAT)).toBe(false);
     expect(waitingForSubAgents(primeB.conversationId!)).toBe(true);
@@ -5663,6 +5665,31 @@ it('archives accepted renamed assignments before broker expiry and restores save
 
 /** A worker that reported its task done, for archiving its chat right away (#1701). */
 describe('finished worker chats', () => {
+  it('keeps unacknowledged completion tickets for mandatory waiting, including failure and browser-owned finish, across restart', async () => {
+    const previous = getConfig();
+    await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, enabled: true, wakePrimeOnWorkerFinish: true, waitForSubAgents: true } });
+    try {
+      startSwarm(2);
+      startWorker('worker-1');
+      expect(waitingForSubAgents(PRIME_CHAT)).toBe(true);
+      const first = finishWorkerConversation('c-worker-1', 'settled browser answer')!;
+      expect(first.report?.completionWakeId).toBeTruthy();
+      expect(waitingForSubAgents(PRIME_CHAT)).toBe(true);
+      offerMessages(PRIME_ID);
+      expect(pendingPrimeCompletionWakes(PRIME_CHAT)).toEqual([first.report!.completionWakeId]);
+      const failure = failAgent('worker-2', 'model unavailable')!;
+      expect(failure.report?.completionWakeId).toBeTruthy();
+      expect(waitingForSubAgents(PRIME_CHAT)).toBe(false);
+      expect(pendingPrimeCompletionWakes(PRIME_CHAT)).toEqual([first.report!.completionWakeId, failure.report!.completionWakeId]);
+      expect(releaseQuiescentRun()).toBe(true);
+      const saved = snapshotSwarm()!;
+      resetAgentsForTests();
+      restoreSwarm(saved);
+      expect(pendingPrimeCompletionWakes(PRIME_CHAT)).toEqual([first.report!.completionWakeId, failure.report!.completionWakeId]);
+      expect(pendingPrimeCompletionWakes('foreign-prime')).toEqual([]);
+      expect(waitingForSubAgents(PRIME_CHAT)).toBe(false);
+    } finally { await saveConfig(previous); }
+  });
   it('only wakes the owning prime for committed, unoffered completion reports when opted in', async () => {
     const previous = getConfig();
     await saveConfig({ ...previous, multiAgent: { ...previous.multiAgent, enabled: true, wakePrimeOnWorkerFinish: true } });

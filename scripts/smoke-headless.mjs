@@ -77,6 +77,12 @@ try {
   await mkdir(project);
   await writeFile(path.join(project, 'hello.txt'), 'node-daemon-fixture\n');
   cli('init', '--manual', '--folder', project, '--keep-urls');
+  // Simulate an existing imported profile that had both old opt-ins disabled.
+  const legacyConfigPath = path.join(profile, 'config.json');
+  const legacyConfig = JSON.parse(await readFile(legacyConfigPath, 'utf8'));
+  legacyConfig.multiAgent.waitForSubAgents = false;
+  legacyConfig.multiAgent.wakePrimeOnWorkerFinish = false;
+  await writeFile(legacyConfigPath, JSON.stringify(legacyConfig));
   const first = await start();
   const hello = await bridgeCall(first.bridge, '/hello');
   assert.equal(hello.status, 200);
@@ -95,12 +101,16 @@ try {
   assert.equal(permissions.body.nodeSettings.connectionState, 'connected');
   const { connectionState, ...settings } = permissions.body.nodeSettings;
   assert.equal(connectionState, 'connected');
-  const changed = { ...settings, maxWorkers: 5 };
+  assert.equal(settings.waitForSubAgents, true);
+  assert.equal(settings.wakePrimeOnWorkerFinish, true);
+  const changed = { ...settings, maxWorkers: 5, waitForSubAgents: false, wakePrimeOnWorkerFinish: false };
   assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: { ...changed, maxWorkers: 999 } }, token)).status, 400);
   assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: changed })).status, 401);
   const saved = await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: changed }, token);
   assert.equal(saved.status, 200);
   assert.equal(saved.body.nodeSettings.maxWorkers, 5);
+  assert.equal(saved.body.nodeSettings.waitForSubAgents, true);
+  assert.equal(saved.body.nodeSettings.wakePrimeOnWorkerFinish, true);
   const tools = await mcp(first.url, 'tools/list');
   assert.ok(tools.result.tools.some(tool => tool.name === 'read'));
   assert.ok(tools.result.tools.some(tool => tool.name === 'agents'));
@@ -119,6 +129,8 @@ try {
   const restored = await bridgeCall(second.bridge, '/workspace-permissions', { action: 'list', key }, token);
   assert.equal(restored.status, 200);
   assert.equal(restored.body.nodeSettings.maxWorkers, 5);
+  assert.equal(restored.body.nodeSettings.waitForSubAgents, true);
+  assert.equal(restored.body.nodeSettings.wakePrimeOnWorkerFinish, true);
   await stop();
   const log = await readFile(path.join(profile, 'app.log'), 'utf8');
   assert.ok(log.includes('connected (build ' + companion + ')'), 'matching companion observed by daemon');

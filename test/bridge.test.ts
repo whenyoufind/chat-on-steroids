@@ -171,6 +171,7 @@ const {
   commitPrimeTransfer,
   bindConversation,
   cancelPrimeTransfer,
+  failAgent,
   finishAgent,
   currentRunId,
   markStagedWorkerWorktree,
@@ -17295,6 +17296,41 @@ describe('the goal loop over the bridge', () => {
       expect(first).toHaveLength(1);
       expect(await offered([chat], true)).toEqual(first);
       expect(await offered([], true)).toEqual([]);
+    } finally { await saveConfig(previous); }
+  });
+
+  it('keeps an idle prime tab protected until all its workers settle, then queues one wake even when the last worker fails', async () => {
+    await pair();
+    const chat = 'cafe0195-0000-4000-8000-000000000195';
+    const worker = 'cafe0196-0000-4000-8000-000000000196';
+    const foreign = 'cafe0197-0000-4000-8000-000000000197';
+    const previous = getConfig();
+    await saveConfig({ ...previous, goal: { ...previous.goal, enabled: false }, multiAgent: { ...previous.multiAgent, enabled: true, waitForSubAgents: true, wakePrimeOnWorkerFinish: true } });
+    try {
+      const at = Date.now();
+      await request('POST', '/events', { body: { conversationId: chat, events: [
+        { kind: 'user_message', time: at, text: 'delegate', messageId: 'm-all-worker' },
+        { kind: 'turn_start', time: at, turnId: 'g-all-worker' },
+        { kind: 'assistant_message', time: at, turnId: 'g-all-worker', messageId: 'a-all-worker', text: 'Waiting for the workers.', state: 'final', final: true },
+        { kind: 'turn_end', time: at, turnId: 'g-all-worker', outcome: 'completed' }
+      ] } });
+      const run = spawn({ workers: [{ task: 'inspect' }, { task: 'test' }], caller: { conversationId: chat } });
+      expect(bindConversation('worker-1', worker, run.runId)).toBe(true);
+      const status = async (openConversations = [chat, foreign]) =>
+        (await request('POST', '/status', { body: { openConversations, supportsCompletionWake: true } })).body;
+      const notices = (body: any) => (body.inputs ?? []).filter((row: any) => row.conversationId === chat && row.existingOnly);
+      const busy = await status();
+      expect(busy.nonDiscardableConversations).toContain(chat);
+      expect(notices(busy)).toEqual([]);
+      finishAgent({ conversationId: worker }, 'inspection complete');
+      const waiting = await status();
+      expect(waiting.nonDiscardableConversations).toContain(chat);
+      expect(notices(waiting)).toEqual([]);
+      expect(failAgent('worker-2', 'model unavailable', undefined, {}, run.runId)?.report).not.toBeNull();
+      expect(notices(await status([foreign]))).toEqual([]);
+      const ready = notices(await status());
+      expect(ready).toHaveLength(1);
+      expect(notices(await status())).toEqual(ready);
     } finally { await saveConfig(previous); }
   });
 

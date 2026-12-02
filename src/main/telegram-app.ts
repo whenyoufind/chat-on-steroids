@@ -62,7 +62,7 @@ export function telegramTargets(action: ChatAction, chats: ReadonlyArray<StatusC
   const own = chats.filter(chat => chat.own !== false && chat.available !== false);
   const pick = (rows: ReadonlyArray<StatusChat & { sessionId: string }>) => rows.map(chat => ({ sessionId: chat.sessionId }));
   // A held turn is running as far as Stop goes: the stop callback ends it too.
-  if (action === 'stop') return pick(own.filter(chat => chat.working || chat.held === true));
+  if (action === 'stop') return pick(own.filter(chat => chat.working && !chat.waitingForWorkers || chat.held === true));
   if (action === 'resume') return pick(own.filter(chat => pausedHere.has(chat.sessionId) && chat.automation === null));
   const automated = own.filter(chat => chat.automation !== null);
   const running = automated.filter(chat => chat.working);

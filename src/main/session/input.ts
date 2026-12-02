@@ -39,7 +39,7 @@ import { autoSelectManagedSkills } from '../skill-routing.js';
 import { SEND_CHECK_RETRY_MS, type SendCheckKind } from '../send-check.js';
 import { asksForImage } from './image-request.js';
 import { readyForWake } from '../worker-archive.js';
-import { pendingPrimeCompletionWakes } from '../agents.js';
+import { pendingPrimeCompletionWakes, waitingForSubAgents } from '../agents.js';
 
 /** ChatGPT's own conversation and message ids; synthetic interim ids never name a branch point. */
 const NATIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -373,7 +373,7 @@ async function workerReportDestination(row: InputEntry): Promise<boolean> {
 }
 async function browserInputAllowed(entry: InputEntry): Promise<boolean> {
   if (entry.error?.startsWith('Local chat setup failed:')) return false;
-  if (entry.purpose === 'worker-report' && !await workerReportDestination(entry)) return false;
+  if (entry.purpose === 'worker-report' && (waitingForSubAgents(entry.conversationId) || !await workerReportDestination(entry))) return false;
   // Scheduled messages are always browser sends after the chat is idle. Refuse any
   // legacy or malformed row that still carries active-turn/tool custody.
   if (entry.scheduled && (entry.directTurn || entry.transportIntent === 'tool' ||
@@ -1151,6 +1151,7 @@ async function materializeOpening(entry: InputEntry): Promise<void> {
  * repeated status pass (or crash between the two durable writes) idempotent. */
 export function fileWorkerReportInput(sessionId: string, conversationId: string, ids: readonly string[]): Promise<string[]> {
   return serial(async () => {
+    if (waitingForSubAgents(conversationId)) return [];
     const pending = new Set(pendingPrimeCompletionWakes(conversationId));
     const wanted = [...new Set(ids)].filter(id => pending.has(id)).slice(0, 200);
     if (!wanted.length) return [];
@@ -1162,7 +1163,7 @@ export function fileWorkerReportInput(sessionId: string, conversationId: string,
     if (current.some(row => row.sessionId === sessionId && !terminal(row))) return [];
     const now = Date.now();
     const row: InputEntry = { id: wanted[0]!, sessionId, conversationId, owner: null, state: 'queued', mode: 'auto',
-      text: '[CoS automatic worker completion notice] One or more of your delegated workers have finished. Call agents action=status once to collect their reports. Continue the existing user task as appropriate; verify findings before relying on them. Do not start unrelated work.',
+      text: '[CoS automatic worker completion notice] Your delegated worker work has an outcome ready to collect. Call agents action=status to collect the reports. Continue the existing user task, address failures, and verify findings before relying on them. Do not finalize while any required worker is still running. Do not start unrelated work.',
       authoredSource: 'none', purpose: 'worker-report', workerReportWakeIds: wanted,
       transportIntent: 'browser', dueAt: now, createdAt: now, model: null, reasoningEffort: null };
     if (!await workerReportDestination(row)) return [];

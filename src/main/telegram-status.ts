@@ -13,6 +13,8 @@ export interface StatusChat {
   approval: boolean;
   /** The chat's turn is running. */
   working: boolean;
+  /** The native turn is idle but its delegated task is still outstanding. */
+  waitingForWorkers?: boolean;
   /** Goal or Loop drives it. */
   automation: 'Goal' | 'Loop' | null;
   /** The person's own chat. A worker's is shown in `/status` but is never a target of a command (CodeRabbit on #1990). */
@@ -49,7 +51,7 @@ export function telegramStatus(chats: readonly StatusChat[], details: boolean, t
   // The ones that wait for the person first: they are why someone asks.
   const ordered = [...relevant].sort((a, b) => Number(b.approval) - Number(a.approval));
   const rows = ordered.slice(0, SHOWN).map(chat => {
-    const state = chat.approval ? text('waits for your approval') : text('working');
+    const state = chat.approval ? text('waits for your approval') : chat.waitingForWorkers ? 'Waiting for workers' : text('working');
     const title = chat.title.replace(/\s+/g, ' ').trim().slice(0, 60) || 'Chat';
     return `• ${title} — ${state}${chat.automation ? ` · ${chat.automation}` : ''}`;
   });
@@ -64,6 +66,7 @@ export interface StatusLookups {
   activityExpiresAt(summary: SessionSummary): number | null | undefined;
   /** The chat holds a turn although the app no longer counts it as working. */
   held?(summary: SessionSummary): boolean;
+  waitingForWorkers?(conversationId: string): boolean;
 }
 
 /**
@@ -75,9 +78,13 @@ export function statusChatsFrom(list: readonly SessionSummary[], lookups: Status
   return list.filter(chat => chat.origin?.kind !== 'helper').map(chat => {
     const goal = chat.conversationId ? lookups.goal(chat.conversationId) : null;
     const card = chat.conversationId ? lookups.card(chat.conversationId) : null;
-    return { sessionId: chat.id, title: chat.title, working: sessionWorkingAt({ ...chat, activityExpiresAt: lookups.activityExpiresAt(chat) }, now),
+    const nativeWorking = sessionWorkingAt({ ...chat, activityExpiresAt: lookups.activityExpiresAt(chat) }, now);
+    const waitingForWorkers = !nativeWorking && !!chat.conversationId && chat.origin?.kind !== 'worker' &&
+      chat.lastTurnOutcome !== 'stopped' && chat.browserRecoveryDismissedAt === undefined && lookups.waitingForWorkers?.(chat.conversationId) === true;
+    return { sessionId: chat.id, title: chat.title, working: nativeWorking || waitingForWorkers,
+      ...(waitingForWorkers ? { waitingForWorkers: true } : {}),
       approval: !!card && !card.answer, own: chat.origin?.kind !== 'worker', held: lookups.held?.(chat) === true, available: !!chat.conversationId,
-      ...(chat.lastTurnOutcome === 'completed' && !chat.activeTurnId && chat.lastTurnEndAt ? { completedEnd: chat.lastTurnEndAt } : {}),
+      ...(chat.lastTurnOutcome === 'completed' && !chat.activeTurnId && !waitingForWorkers && chat.lastTurnEndAt ? { completedEnd: chat.lastTurnEndAt } : {}),
       startedAt: chat.startedAt,
       automation: goal?.enabled ? (goal.mode === 'loop' ? 'Loop' as const : 'Goal' as const) : null };
   });

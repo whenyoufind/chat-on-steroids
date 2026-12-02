@@ -1425,10 +1425,9 @@ function registerAgentsTool(reg: SurfaceRegistrar): void {
                   // A request-owned run answers only that request (#1841): no promise of later results.
                   (becamePrime && isRequestOnlyCaller(currentCaller())
                     ? 'Do not wait for its results in a later, separate request; they cannot arrive there.'
-                    : 'Carry on with your own work — results and ' +
-                      'messages arrive at the end of later tool results, so there is nothing to wait for and never anything ' +
-                      'to poll. A short correction with action=message while a worker is still going is far cheaper than ' +
-                      'the alternative.')
+                    : getConfig().multiAgent.waitForSubAgents && getConfig().multiAgent.wakePrimeOnWorkerFinish
+                      ? 'Continue useful independent work. Do not finalize the task until your delegated workers have reported and you have checked their results. If nothing useful remains, yield with a waiting update; CoS will wake this open prime after its workers settle. Do not poll repeatedly.'
+                      : 'Carry on with your own work — results and messages arrive at the end of later tool results. Collect pending reports before claiming the task is complete; do not poll repeatedly.')
               }
             ],
             structuredContent: {

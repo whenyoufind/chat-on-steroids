@@ -1,5 +1,5 @@
 import { acceptAgentMutation, measureSleepingWorkers } from './agent-admission.js';
-import { statusForCaller, stageMessages, requestWorkerRevivals } from './agents.js';
+import { statusForCaller, stageMessages, requestWorkerRevivals, waitingForSubAgents, pendingPrimeCompletionWakes } from './agents.js';
 import { projectTopicEvent, hydrateTopicEvent, matchesTopicMessage, projectTopicActivity, topicHistoryText, topicImageAssets, topicImageExtension } from './telegram-transcript.js';
 import { submitMobile, type MobileWorker } from './telegram-mobile.js';
 import { stageInputAttachment } from './session/input-attachments.js';
@@ -227,7 +227,7 @@ export async function startTelegramRuntime(options: { fetch: (url: string, init:
     },
     chats: async () => options.offlineSetup ? [] : statusChatsFrom(await listSessions(),
       { goal: goalSwitchFor, card: approvalCardView, activityExpiresAt: sessionActivityExpiresAt,
-        held: sessionHoldsTurn }, Date.now()),
+        held: sessionHoldsTurn, waitingForWorkers: id => waitingForSubAgents(id) || pendingPrimeCompletionWakes(id).length > 0 }, Date.now()),
     // Phase 2 (2026-10-31): the app's own Stop and Goal/Loop switch, and the composer's send path.
     stop: async (sessionId, expectedTurn) => {
       try {
