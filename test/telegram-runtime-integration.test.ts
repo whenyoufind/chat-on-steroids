@@ -165,6 +165,8 @@ it('drives the production Telegram runtime through native topics, browser receip
     expect(fileFetch).toHaveBeenCalledTimes(1);
     const entry = (await input.listInputs()).find(r => r.id === id)!;
     expect(entry).toMatchObject({ opening: true, via: 'telegram', sessionId: id, projectId: project.id, ...selection, attachments: [{ name: 'test.txt', size: bytes.length }] });
+    const acknowledgements = () => calls.filter(c => c.method === 'sendMessage' && c.params.text === '✓ Accepted.');
+    expect(acknowledgements()).toEqual([expect.objectContaining({ params: expect.objectContaining({ message_thread_id: thread, disable_notification: true }) })]);
     const owner = 'mobile-ui-browser', conversationId = randomUUID();
     expect((await post('/input/claim', { id, owner, conversationId: null, requiresAuthorization: true })).body.input).toMatchObject({ id, ...selection });
     expect(Buffer.from(await readInputAttachmentChunk(entry.attachments![0]!, 0), 'base64')).toEqual(bytes);
@@ -192,6 +194,7 @@ it('drives the production Telegram runtime through native topics, browser receip
     await boot();
     await say('Duplicate', thread, { message_id: 10000 });
     expect((await input.listInputs()).filter(r => r.via === 'telegram')).toHaveLength(1);
+    expect(acknowledgements()).toHaveLength(1);
     const resumedConversationId = randomUUID();
     expect(await rebindSession(id, conversationId, resumedConversationId)).toBe(true);
     await say('Continue from phone', thread, { message_id: 10001 });

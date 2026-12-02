@@ -589,10 +589,29 @@ export function createTelegram(deps: TelegramDeps) {
       current, file => deps.download!(file, current)).catch(() => 'failed' as const);
     if (!current()) return;
     await topics.finishClaim(thread, message.message_id, result, !chat && ['off', 'model', 'file', 'project'].includes(result));
+    const admissionCurrent = () => current() && topics.binding(thread)?.lastInbound === message.message_id;
+    if (result === 'sent' || result === 'queued') {
+      // The durable outbox accepted the task, not necessarily the browser Send.
+      // Keep this deliberately short and English, regardless of the panel language.
+      const acknowledgement = result === 'queued' ? '✓ Queued.' : '✓ Accepted.';
+      if (!admissionCurrent()) return;
+      const answer = await reply(link.chatId, acknowledgement, extra, admissionCurrent);
+      // A definite flood refusal is safe to retry once. Never repeat an ambiguous
+      // network send, and don't hold the update poll through a long flood window.
+      if (answer?.error_code === 429 && !answer.ok && admissionCurrent()) {
+        const delay = floodDelay(answer.parameters?.retry_after);
+        if (delay <= 5000) {
+          try { await deps.sleep(delay, loop?.signal ?? new AbortController().signal); }
+          catch { return; }
+          if (admissionCurrent()) await reply(link.chatId, acknowledgement, extra, admissionCurrent);
+        }
+      }
+      return;
+    }
     const messages: Record<MobileResult, TelegramText> = { ...STEER_TEXTS, failed: 'Message admission is uncertain. Check CoS before resending.',
       duplicate: 'This message was already handled.', model: 'Selected model is no longer available.',
       file: 'File could not be downloaded or staged. Send it again.', project: 'Project is no longer available.' };
-    if (current()) await say(messages[result]);
+    if (admissionCurrent()) await reply(link.chatId, deps.text(messages[result]), extra, admissionCurrent);
   }
 
   /** `/stop`, `/pause`, `/resume`: the chat replied to, else the only one it can mean. */

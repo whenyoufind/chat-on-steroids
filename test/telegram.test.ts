@@ -7,7 +7,7 @@ const TOKEN = '123456789:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ1';
 const ME = 4242, STRANGER = 777;
 
 /** A scripted Telegram: getUpdates hands out what tests queue, then waits like a long poll. */
-function fakeTelegram(options: { token?: string | null; link?: TelegramLink | null; now?: () => number; topicState?: { value: unknown }; mobile?: MobileBackend; transcript?: TelegramDeps['transcript'] } = {}) {
+function fakeTelegram(options: { token?: string | null; link?: TelegramLink | null; now?: () => number; sleep?: TelegramDeps['sleep']; topicState?: { value: unknown }; mobile?: MobileBackend; transcript?: TelegramDeps['transcript'] } = {}) {
   const calls: Array<{ method: string; params: Record<string, any> }> = [];
   const batches: Array<TelegramReply | Error> = [];
   let waiting: ((reply: TelegramReply | Error) => void) | null = null;
@@ -72,7 +72,7 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
     steer,
     text: (source, values = []) => values.reduce<string>((out, value, index) => out.replace(`{${index}}`, String(value)), source),
     changed: changes,
-    sleep: async () => undefined,
+    sleep: options.sleep ?? (async () => undefined),
     random: count => Array.from({ length: count }, (_, index) => index)
   });
   const deliver = (reply: TelegramReply | Error) => { if (waiting && !batches.length) waiting(reply); else batches.push(reply); };
@@ -770,6 +770,55 @@ describe('mobile native-topic workflow', () => {
     t.queue(t.button(ME, data, thread === undefined ? {} : { message_thread_id: thread }));
     await t.settled();
   };
+
+  it('acknowledges durable admission once in the exact topic, distinguishing queued inputs and rejecting replays', async () => {
+    const { backend } = fakeMobile();
+    const t = current = fakeTelegram({ link: linked(), topicState: { value: null }, mobile: backend });
+    t.chats.mockResolvedValue([chat('a'), chat('b')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    backend.send.mockResolvedValueOnce('sent').mockResolvedValueOnce('queued').mockResolvedValueOnce('failed');
+    const first = t.message(ME, 'First', { message_thread_id: 2001 });
+    const second = t.message(ME, 'Second', { message_thread_id: 2002 });
+    t.queue(first, second, t.message(ME, 'Uncertain', { message_thread_id: 2001 }));
+    await t.settled();
+    t.queue({ ...first, update_id: 50000 }, { ...second, update_id: 50001 });
+    await t.settled();
+    expect(backend.send).toHaveBeenCalledTimes(3);
+    expect(t.sent().filter(m => m.text === '✓ Accepted.' || m.text === '✓ Queued.')).toEqual([
+      expect.objectContaining({ message_thread_id: 2001, text: '✓ Accepted.', disable_notification: true }),
+      expect.objectContaining({ message_thread_id: 2002, text: '✓ Queued.', disable_notification: true })
+    ]);
+    expect(t.sent().at(-1)).toMatchObject({ message_thread_id: 2001, text: 'Message admission is uncertain. Check CoS before resending.' });
+  });
+
+  it('retries a definite short acknowledgement flood refusal once, but not an ambiguous send', async () => {
+    const { backend } = fakeMobile();
+    let now = Date.now();
+    const t = current = fakeTelegram({ link: linked(), topicState: { value: null }, mobile: backend,
+      now: () => now, sleep: async ms => { now += ms; } });
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    let attempts = 0;
+    t.replies.sendMessage = params => {
+      if (params.text !== '✓ Accepted.') return { ok: true, result: { message_id: 9999 } };
+      attempts++;
+      if (attempts === 1) return { ok: false, error_code: 429, parameters: { retry_after: 2 } };
+      if (attempts === 3) throw new Error('ambiguous network response');
+      return { ok: true, result: { message_id: 10000 } };
+    };
+    t.queue(t.message(ME, 'Flood', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(attempts).toBe(2);
+    expect(backend.send).toHaveBeenCalledTimes(1);
+    t.queue(t.message(ME, 'Ambiguous reply', { message_thread_id: 2001 }));
+    await t.settled();
+    expect(attempts).toBe(3);
+    expect(backend.send).toHaveBeenCalledTimes(2);
+  });
 
   it('creates a project draft by buttons, selects a real model and effort, then submits once and restores the topic after restart', async () => {
     const { backend, project } = fakeMobile();
