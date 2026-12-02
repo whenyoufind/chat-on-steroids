@@ -354,10 +354,11 @@ function load() {
 }
 
 async function loadOnce() {
-  const stored = await chrome.storage.local.get(['port', 'token', 'disconnected', 'deferredRevivals', 'commandAckOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement']);
+  const stored = await chrome.storage.local.get(['port', 'token', 'disconnected', 'deferredRevivals', 'commandAckOutbox', 'inputOpenings', 'desktopInputTabs', 'stopOpenings', 'browserId', 'connectorNames', 'ownCoreApp', 'connectorApps', 'backgroundPlacement', 'workerWindowMode']);
   port = typeof stored.port === 'number' ? stored.port : null;
   connectorNames = cleanConnectorNames(stored.connectorNames);
   setBackgroundPlacement(stored.backgroundPlacement);
+  workerWindowMode = stored.workerWindowMode === true;
   ownCoreApp = cleanOwnCoreApp(stored.ownCoreApp);
   connectorApps = cleanConnectorApps(stored.connectorApps);
   // Tells this browser apart from another one paired with the same app, so a new chat is opened
@@ -1973,15 +1974,18 @@ let backgroundWindowBounds = { width: 800, height: 600 };
  * Anything but 'group', including an app that does not send it, means the window.
  */
 let backgroundPlacement = 'window';
+let workerWindowMode = false;
 function setBackgroundPlacement(value) {
   const next = value === 'group' ? 'group' : 'window';
   const changed = next !== backgroundPlacement;
   backgroundPlacement = next;
   return changed;
 }
-async function rememberBackgroundPlacement(value) {
-  if (!setBackgroundPlacement(value)) return;
-  try { await chrome.storage.local.set({ backgroundPlacement }); } catch { /* Kept in memory for this worker. */ }
+async function rememberBackgroundPlacement(value, workerOnly = false) {
+  const changed = setBackgroundPlacement(value) || workerWindowMode !== workerOnly;
+  workerWindowMode = workerOnly;
+  if (!changed) return;
+  try { await chrome.storage.local.set({ backgroundPlacement, workerWindowMode }); } catch { /* Kept in memory for this worker. */ }
 }
 /** Group mode needs the setting and the browser's tab-group API; anything else uses the window. */
 function groupsAvailable() {
@@ -2312,17 +2316,35 @@ async function moveToBackgroundWindow(tab) {
 /** Reconstruct ownership from the app's existing tab policy after extension reload or
  * OS browser startup. A cached window id alone never survives a browser restart. */
 async function reconcileBackgroundWindow(policy) {
+  if (policy.workerWindowMode === true && policy.workerWindow !== true) return false;
+  const workerOnly = policy.workerWindowMode === true;
   const grouped = groupsAvailable();
   // Helper tabs (model catalog, successor chats) are background even with Background chats off,
   // so group mode re-finds its group either way. Window mode keeps today's gate.
-  if (policy.background !== true && !grouped) return;
-  const managed = new Set((Array.isArray(policy.managedConversations) ? policy.managedConversations : []).map(cleanConversationId).filter(Boolean));
+  if (!workerOnly && policy.background !== true && !grouped) return;
+  const conversations = workerOnly ? policy.workerConversations : policy.managedConversations;
+  const managed = new Set((Array.isArray(conversations) ? conversations : []).map(cleanConversationId).filter(Boolean));
   const inputIds = new Set((Array.isArray(policy.inputs) ? policy.inputs : []).map(input => input?.id).filter(id => typeof id === 'string'));
-  const commandIds = new Set(Array.isArray(policy.commandIds) ? policy.commandIds : []);
+  const commandList = workerOnly ? policy.workerCommandIds : policy.commandIds;
+  const commandIds = new Set(Array.isArray(commandList) ? commandList : []);
   const owns = tab => {
-    if (managed.has(conversationForTab(tab))) return true;
+    if (tab.incognito) return false;
+    if (!workerOnly && managed.has(conversationForTab(tab))) return true;
     try {
       const url = new URL(tab.pendingUrl || tab.url || '');
+      if (workerOnly) {
+        // Never use the registry fallback for a tab that navigated from a
+        // worker to New Chat. Only the actual current/pending route is proof.
+        const chat = conversationFromUrl(url.href);
+        if (chat) return managed.has(chat);
+        if (url.origin !== 'https://chatgpt.com' || url.pathname !== '/') return false;
+        const query = url.searchParams.get('clf'), fragment = new URLSearchParams(url.hash.slice(1)).get('clf');
+        if (query || fragment) return (!query || !fragment || query === fragment) && commandIds.has(query || fragment);
+        const custody = discardProtectedTabs[String(tab.id)];
+        return Boolean(custody && commandIds.has(custody.commandId) &&
+          custody.documentId && custody.documentId === tabDocuments[String(tab.id)] &&
+          url.pathname === new URL(custody.url).pathname);
+      }
       if (url.origin !== 'https://chatgpt.com') return false;
       const inputId = url.searchParams.get('cos-input') || new URLSearchParams(url.hash.slice(1)).get('cos-input');
       // Catalog markers retain ownership across browser restart so the warm empty
@@ -2335,11 +2357,19 @@ async function reconcileBackgroundWindow(policy) {
   };
   // #128: group mode never moves tabs. Tabs the user dragged out stay out, and nothing is pulled
   // into or out of the user's own window; only the group itself is re-found.
-  if (grouped) return inBackgroundWindow(() => adoptBackgroundGroup(owns));
+  if (grouped && !workerOnly) return inBackgroundWindow(() => adoptBackgroundGroup(owns));
   return inBackgroundWindow(async () => {
     let window = await storedBackgroundWindow();
     const tabs = await chrome.tabs.query({});
     const owned = tabs.filter(tab => Number.isInteger(tab.id) && Number.isInteger(tab.windowId) && !tab.pinned && owns(tab));
+    if (workerOnly && window && (!tabs.some(tab => tab.windowId === window.id && owns(tab)) ||
+        tabs.some(tab => tab.windowId === window.id && !owns(tab)))) {
+      // Old builds may have adopted the user's all-ChatGPT window. Relinquish
+      // it instead of moving the prime or stealing its focus.
+      if ((await geckoOpeningLease().catch(() => null))?.windowId === window.id) return false;
+      await forgetBackgroundWindow();
+      window = null;
+    }
     if (!window) {
       // Only adopt a window made entirely of app-owned tabs. A personal window
       // containing one managed conversation is not authority over its other tabs.
@@ -2351,7 +2381,28 @@ async function reconcileBackgroundWindow(policy) {
         break;
       }
     }
+    if (workerOnly && !window && owned.length) {
+      // Mixed personal/worker windows are never adopted. Move only a freshly
+      // rechecked worker to a new dedicated window, leaving all personal tabs.
+      for (const tab of owned) {
+        try {
+          const current = await chrome.tabs.get(tab.id);
+          if (current.pinned || !owns(current)) continue;
+          window = await chrome.windows.create({ tabId: current.id, type: 'normal', ...backgroundWindowBounds, focused: false });
+          if (!Number.isInteger(window?.id)) return false;
+          await rememberBackgroundWindow(window.id);
+          // Keep the worker window paintable: minimizing Gecko can stall
+          // native turn updates and readiness of a reusable worker.
+          break;
+        } catch { /* Reconsider on the next maintenance pass. */ }
+      }
+    }
     if (!window || !Number.isInteger(window.id)) return false;
+    if (workerOnly && window.state === 'minimized' && window.focused === false &&
+        !(await geckoOpeningLease().catch(() => null))) {
+      try { await chrome.windows.update(window.id, { state: 'normal', focused: false }); }
+      catch { /* Do not focus the window as a fallback. */ }
+    }
     for (const tab of owned) {
       if (tab.windowId === window.id) continue;
       // The app's policy is conversation/command scoped; re-read after every
@@ -2389,10 +2440,10 @@ async function inAppGroup(tab) {
   return (await storedBackgroundGroup())?.id === tab.groupId;
 }
 /** Only app-owned windows are sized; no tab placement changes window focus/state. */
-async function createChatTab(url, background = false, active = !background, render = false) {
-  if (!background) return createUserWindowTab(url, active);
+async function createChatTab(url, background = false, active = !background, render = false, worker = false) {
+  if (!background || (workerWindowMode && !worker)) return createUserWindowTab(url, active);
   return inBackgroundWindow(async () => {
-    if (!render && groupsAvailable()) {
+    if (!worker && !render && groupsAvailable()) {
       // A grouped tab is always inactive: selecting it would switch the user's own window.
       const grouped = await createGroupedTab(url);
       if (grouped) return grouped;
@@ -2410,7 +2461,7 @@ async function createChatTab(url, background = false, active = !background, rend
     const window = await chrome.windows.create({ url, type: 'normal', ...backgroundWindowBounds, focused: false });
     if (!Number.isInteger(window?.id) || !window.tabs?.[0]) throw new Error('background_window_not_ready');
     await rememberBackgroundWindow(window.id);
-    if (!render) await chrome.windows.update(window.id, { state: 'minimized', focused: false });
+    if (!render && !worker) await chrome.windows.update(window.id, { state: 'minimized', focused: false });
     return window.tabs[0];
   });
 }
@@ -4017,7 +4068,7 @@ async function maintainOnce() {
     ...(extensionUpdateHold ? { updateHold: extensionUpdateHold } : {}) }) });
   if (intent !== connectionEpoch || !token || disconnected) return;
   if (!reply.ok || !reply.data) { await renderingLeases(() => activeTabs?.revoke()); return; }
-  await rememberBackgroundPlacement(reply.data.backgroundPlacement);
+  await rememberBackgroundPlacement(reply.data.backgroundPlacement, reply.data.workerWindowMode === true);
   const liveChats = new Set(Array.isArray(reply.data.nonDiscardableConversations) ? reply.data.nonDiscardableConversations : []);
   const liveOpenings = new Set(Array.isArray(reply.data.inputOpeningIds) ? reply.data.inputOpeningIds : []);
   const liveCommands = new Set(Array.isArray(reply.data.commandIds) ? reply.data.commandIds : []);
@@ -4419,7 +4470,8 @@ async function performBrowserRepairs(repairs, policy) {
       }
       if (target) await chrome.tabs.reload(target.id);
       else {
-        await createChatTab(`https://chatgpt.com/c/${encodeURIComponent(conversationId)}`, policy.background === true, focus);
+        const worker = policy.workerWindow === true && Array.isArray(policy.workerConversations) && policy.workerConversations.includes(conversationId);
+        await createChatTab(`https://chatgpt.com/c/${encodeURIComponent(conversationId)}`, worker || policy.background === true, focus, worker, worker);
       }
     } catch {
       // A tab changed between the scan and action, or Chrome refused it. Report the exact failed
@@ -6338,7 +6390,7 @@ async function placeSuccessorChatOnce(raw, tabId) {
       // deadline remains the only truthful fallback; do not mint another opening attempt.
     }
   };
-  if (id && raw.background === true) {
+  if (id && (raw.background === true || raw.workerWindow === true)) {
     const marker = `clf=${encodeURIComponent(id)}`;
     const model = commandModelSlug(raw.model);
     const effort = commandReasoningEffort(raw.reasoningEffort);
@@ -6347,7 +6399,7 @@ async function placeSuccessorChatOnce(raw, tabId) {
     const url = `https://chatgpt.com/?${query.join('&')}#${marker}`;
     let created;
     try {
-      created = await createChatTab(url, true);
+      created = await createChatTab(url, true, false, raw.workerWindow === true, raw.workerWindow === true);
     } catch (error) {
       await failPlacement(`successor_tab_create_failed: ${placementError(error)}`);
       return;
@@ -6578,7 +6630,7 @@ function recoverDeferredRevivals() {
         // A worker revival is background work; do not select its tab in the user's window. In
         // tab-group mode it joins the app's group like every other background tab (#128).
         const separate = routing.workerWindow && geckoOpeningSupported();
-        const created = separate ? await createChatTab(url, true, true, true) :
+        const created = separate ? await createChatTab(url, true, true, true, true) :
           groupsAvailable() ? await createChatTab(url, true) : await createUserWindowTab(url, false);
         if (created && typeof created.id === 'number') tabs.push({ ...created, url });
       } catch {

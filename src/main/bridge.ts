@@ -3905,8 +3905,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
             row.sendAuthorizedAt === undefined && row.deliveredAt === undefined && !row.conversationId &&
             Date.now() - row.createdAt < CANCELLED_OPENING_CLOSE_MS)
             .map(row => ({ id: row.id, conversationId: null, opening: true, close: true })))],
-        background: getConfig().ui.backgroundChats === true,
+        background: !workspaceWorkerWindow() && getConfig().ui.backgroundChats === true,
+        workerWindowMode: workspaceWorkerWindow(),
         workerWindow: workspaceWorkerWindow() && mayTakeWorkers(req),
+        workerCommandIds: commands.filter(command => workerCommand(command.spec)).map(command => command.id),
         // #128: where the companion puts background tabs. Unknown or absent means the window.
         backgroundPlacement: !workspaceWorkerWindow() && getConfig().ui.backgroundPlacement === 'group' ? 'group' : 'window',
         browserOnly: getConfig().ui.browserOnly === true,
@@ -5060,6 +5062,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         // The question whose turn this app has already ended, while nothing is running. See
         // settledQuestionOf(): a reloaded page must not reopen it as a turn nobody recorded.
         settledQuestionId: live.activeTurnId ? null : settledQuestionOf(summary?.timelineTurns),
+        // Exact durable completion, not a liveness timeout or a broker sleep.
+        // A stale local recorder can reconcile this same turn during revival.
+        settledTurnId: !live.activeTurnId && summary?.lastTurnOutcome === 'completed'
+          ? settledTurnOf(summary.timelineTurns) : null,
         ...(pendingStop?.spec.type === 'stop' ? { stopTurn: { turnId: pendingStop.spec.turnId, userMessageId: pendingStop.spec.userMessageId ?? null } } : {}),
         // A revival names an existing worker conversation. The extension, which alone can
         // inspect Chrome's real tab set, routes it to that tab before it considers opening one.
@@ -9817,10 +9823,20 @@ const failedTurnQuiet = new Map<string, { sessionId: string; outcome: 'failed' |
  * this app has just put down.
  */
 function settledQuestionOf(turns: TimelineTurns | undefined): string | null {
+  const newest = latestTimelineTurn(turns);
+  return newest && newest[1].endTime !== undefined && typeof newest[1].questionId === 'string' ? newest[1].questionId : null;
+}
+
+function settledTurnOf(turns: TimelineTurns | undefined): string | null {
+  const newest = latestTimelineTurn(turns);
+  return newest && newest[1].endTime !== undefined && typeof newest[1].questionId === 'string' ? newest[0] : null;
+}
+
+function latestTimelineTurn(turns: TimelineTurns | undefined): [string, TimelineTurns[string]] | null {
   if (!turns) return null;
-  let newest: TimelineTurns[string] | null = null;
-  for (const turn of Object.values(turns)) if (!newest || turn.origin > newest.origin) newest = turn;
-  return newest && newest.endTime !== undefined && typeof newest.questionId === 'string' ? newest.questionId : null;
+  let newest: [string, TimelineTurns[string]] | null = null;
+  for (const entry of Object.entries(turns)) if (!newest || entry[1].origin > newest[1].origin) newest = entry;
+  return newest;
 }
 
 async function assistantRepairSource(sessionId: string): Promise<NonNullable<Repair['assistantSource']>> {
@@ -10711,6 +10727,13 @@ async function browserTabPolicy(openConversations: Set<string>) {
       .filter(id => openConversations.has(id) && !protectedChats.has(id)).sort(),
     conversationActivityAt: Object.fromEntries(lastActivity),
     managedConversations: [...managed].sort(),
+    // Managed includes ordinary/prime sessions for lifecycle bookkeeping; it
+    // does not authorize moving those sessions into the separate worker window.
+    workerConversations: [...new Set([
+      ...summaries.filter(row => row.origin?.kind === 'worker' && row.conversationId).map(row => row.conversationId!),
+      ...swarmState().agents.filter(agent => agent.role === 'worker' && agent.conversationId).map(agent => agent.conversationId!),
+      ...closableWorkerConversations(0)
+    ])].sort(),
     reusableConversations: available.filter(id => quietFor(id, 120_000) && !isGoalDecisionChat(id) &&
       !supersededSourceConversations().includes(id)).sort(),
     nonDiscardableConversations: [...protectedChats].sort(),

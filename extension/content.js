@@ -7727,6 +7727,20 @@
       // Checked again: refreshFiber() talks to the page context, so the tab can move
       // between the check above and the painting below.
       if (!current()) return;
+      // The exact same local generation may already have been completed by
+      // the durable recorder while this hidden document kept its old state.
+      // Neither a worker's broker state nor missing Stop alone is sufficient.
+      if (commandAttempt?.phase === 'waiting' && bootstrap === 'worker' &&
+          generating && turnId && data.settledTurnId === turnId && !data.recordedTurnId &&
+          openedUserMessageId && data.settledQuestionId === openedUserMessageId &&
+          stopQuestionMatches(openedUserMessageId) && !stopRequestedAt &&
+          !CLF_DOM.generating() && !CLF_DOM.stopButton?.() && !approvalHolding() &&
+          pendingTools === 0 && !nativeBusy && !goalBusy && !job?.busy) {
+        finishGeneration(generationTurn(), { outcome: 'completed' }, false);
+      }
+      // Pending tools and native job state can change with no DOM mutation.
+      // The revival waiter must see that fresh snapshot even on a hidden tab.
+      notifyCommandReadiness();
       paint();
       renderStreams();
       foldBootstrap();
@@ -12672,6 +12686,9 @@
         reportedReason = reason;
         void ask({ type: 'command_step', id, client: RUN_ID, step: reason }).catch(() => undefined);
       };
+      // Refresh the existing recorder's authoritative state when a wake is
+      // offered. An inactive Gecko tab need not have run its poll timer yet.
+      void pullActivity().catch(() => undefined);
       if (!(await waitForRevivalSubmitReady(openedConversation, attempt, reportWait))) return;
     }
     if (attempt?.cancelled) return;

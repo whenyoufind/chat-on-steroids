@@ -247,13 +247,16 @@ function groupHarness(options: { tabs?: GTab[]; windows?: Win[]; lastFocused?: n
       } }
   };
   if (!options.noGroupsApi) chrome.tabGroups = { get: groupGet, update: groupUpdate, query: groupQuery };
-  const api = vm.runInNewContext(`${code}\n({ createChatTab, reconcileBackgroundWindow, setBackgroundPlacement, acquireGeckoOpening, reconcileGeckoOpening })`, {
+  const api = vm.runInNewContext(`${code}\n({ createChatTab, reconcileBackgroundWindow, setBackgroundPlacement, rememberBackgroundPlacement, acquireGeckoOpening, reconcileGeckoOpening })`, {
     URL, URLSearchParams, Promise, isChatGptUrl: (value: string) => /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//.test(value),
     cleanConversationId: (value: unknown) => typeof value === 'string' ? value : null,
     conversationForTab: (tab: Tab) => new URL(tab.url).pathname.match(/^\/c\/(.+)$/)?.[1] ?? null,
+    conversationFromUrl: (url: string) => new URL(url).pathname.match(/^\/c\/(.+)$/)?.[1] ?? null,
+    discardProtectedTabs: {}, tabDocuments: {},
     chrome
-  }) as { createChatTab(url: string, background: boolean, active?: boolean): Promise<GTab>;
+  }) as { createChatTab(url: string, background: boolean, active?: boolean, render?: boolean, worker?: boolean): Promise<GTab>;
     reconcileBackgroundWindow(policy: object): Promise<boolean>; setBackgroundPlacement(value: unknown): boolean;
+    rememberBackgroundPlacement(value: unknown, workerOnly: boolean): Promise<void>;
     acquireGeckoOpening(id: string, tab: GTab, current: (tab: GTab) => boolean): Promise<{ id: string; tab: number } | null>;
     reconcileGeckoOpening(active: string[], options?: { statusStartedAt?: number; commandIds?: string[] }): Promise<{ id: string; tab: number } | null> };
   api.setBackgroundPlacement(options.placement ?? 'group');
@@ -261,6 +264,48 @@ function groupHarness(options: { tabs?: GTab[]; windows?: Win[]; lastFocused?: n
     windowCreate, windowUpdate, lastFocused, getAll };
 }
 const TITLE = 'Chat On Steroids';
+
+it('Headless separates workers from a mixed cached window without moving the prime, even on repeated reconciliation', async () => {
+  const app = groupHarness({ gecko: true, placement: 'window', session: { chatBackgroundWindow: 1 },
+    windows: [{ id: 1, focused: true, state: 'normal' }, { id: 2, state: 'normal', focused: false }],
+    tabs: [{ id: 11, windowId: 1, url: 'https://chatgpt.com/c/prime', active: true },
+      { id: 12, windowId: 1, url: 'https://chatgpt.com/c/worker-a' },
+      { id: 13, windowId: 2, url: 'https://chatgpt.com/c/worker-b' },
+      { id: 14, windowId: 2, url: 'https://chatgpt.com/c/ordinary' }] });
+  const policy = { workerWindowMode: true, workerWindow: true, background: false,
+    managedConversations: ['prime', 'ordinary', 'worker-a', 'worker-b'],
+    workerConversations: ['worker-a', 'worker-b'], workerCommandIds: [] };
+  await app.rememberBackgroundPlacement('window', true);
+  expect(await app.reconcileBackgroundWindow(policy)).toBe(true);
+  const owner = app.tabs.get(12)!.windowId;
+  expect(owner).not.toBe(1);
+  expect(owner).not.toBe(2);
+  expect(app.tabs.get(13)!.windowId).toBe(owner);
+  expect(app.tabs.get(11)!.windowId).toBe(1);
+  expect(app.tabs.get(14)!.windowId).toBe(2);
+  expect(app.windowCreate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ tabId: 12, focused: false }));
+  expect(app.windowUpdate).not.toHaveBeenCalled();
+  const moveCount = app.move.mock.calls.length;
+  await app.reconcileBackgroundWindow(policy);
+  expect(app.move).toHaveBeenCalledTimes(moveCount);
+  const fresh = await app.createChatTab('https://chatgpt.com/?clf=new-worker', true, false, true, true);
+  expect(fresh.windowId).toBe(owner);
+  const ordinary = await app.createChatTab('https://chatgpt.com/?cos-input=ordinary', true, false);
+  expect(ordinary.windowId).toBe(1);
+  expect(app.windowCreate).toHaveBeenCalledTimes(1);
+});
+
+it('Headless never moves a prime carrying a command-looking query or a worker tab now on New Chat', async () => {
+  const app = groupHarness({ placement: 'window', windows: [{ id: 1 }, { id: 2 }],
+    tabs: [{ id: 1, windowId: 1, url: 'https://chatgpt.com/c/prime?clf=worker-command' },
+      { id: 2, windowId: 1, url: 'https://chatgpt.com/' },
+      { id: 3, windowId: 2, url: 'https://chatgpt.com/c/worker' }] });
+  await app.reconcileBackgroundWindow({ workerWindowMode: true, workerWindow: true,
+    managedConversations: ['prime', 'worker'], workerConversations: ['worker'], workerCommandIds: ['worker-command'] });
+  expect(app.session.chatBackgroundWindow).toBe(2);
+  expect(app.move).not.toHaveBeenCalled();
+  expect(app.windowCreate).not.toHaveBeenCalled();
+});
 
 const openingId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 const anotherOpening = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
