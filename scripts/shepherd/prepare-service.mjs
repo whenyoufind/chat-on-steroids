@@ -41,6 +41,30 @@ export function serviceEnvironment(env, secretTool, checkout = root) {
   const result = allowed.flatMap(key => env[key] ? [key + '=' + env[key]] : []);
   for (const key of ['HOME', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'])
     if (!result.some(row => row.startsWith(key + '='))) result.push(key + '=' + ({ HOME: home, XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: bus })[key]);
+  // Node's native fetch needs explicit opt-in to proxy environment variables.
+  // Never serialize proxy credentials into a generated Scheme configuration.
+  const proxy = key => {
+    const upper = env[key], lower = env[key.toLowerCase()];
+    if (upper && lower && upper !== lower) throw new Error('Conflicting proxy environment variables: ' + key);
+    const value = upper || lower;
+    if (!value) return null;
+    let url;
+    try { url = new URL(value); } catch { throw new Error('Invalid proxy URL: ' + key); }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+        url.search || url.hash || url.pathname !== '/')
+      throw new Error('Use an HTTP(S) proxy without embedded credentials: ' + key);
+    return value;
+  };
+  const http = proxy('HTTP_PROXY'), https = proxy('HTTPS_PROXY');
+  if (http || https) {
+    for (const [key, value] of [['HTTP_PROXY', http || https], ['HTTPS_PROXY', https || http]]) {
+      result.push(key + '=' + value, key.toLowerCase() + '=' + value);
+    }
+    const bypass = [...new Set(['localhost', '127.0.0.1', '::1',
+      ...[env.NO_PROXY, env.no_proxy].flatMap(value => (value || '').split(',').map(s => s.trim()).filter(Boolean))])].join(',');
+    result.push('NO_PROXY=' + bypass, 'no_proxy=' + bypass, 'NODE_USE_ENV_PROXY=1');
+  }
+  if (env.NODE_USE_SYSTEM_CA === '1') result.push('NODE_USE_SYSTEM_CA=1');
   result.push('PATH=' + [...new Set(paths)].join(':'));
   return result;
 }

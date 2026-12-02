@@ -120,6 +120,25 @@ herd start chat-on-steroids-node
 herd status chat-on-steroids-node
 ```
 
+If the graphical session requires an HTTP proxy for Telegram or the MCP
+connection, export its working settings **before generating the service**.
+For example (replace the port with your own local proxy):
+
+```bash
+export HTTP_PROXY=http://127.0.0.1:10809
+export HTTPS_PROXY="$HTTP_PROXY"
+export NO_PROXY=localhost,127.0.0.1,::1
+export NODE_USE_ENV_PROXY=1
+export NODE_USE_SYSTEM_CA=1
+```
+
+The generator preserves HTTP(S) proxy settings, enables Node's proxy support,
+and adds the loopback bypass so browser/MCP traffic stays local. Conflicting
+uppercase/lowercase proxy values and URLs containing credentials are rejected.
+Do not place proxy passwords in generated service files. Keep the local proxy
+running before starting CoS. Node's environment proxy and system CA options
+require a Node version supporting them (tested with 26.12.1).
+
 If `secret-tool` already exists on PATH, use `node scripts/shepherd/prepare-service.mjs`
 without `guix shell libsecret --`. Alternatively pass
 `--secret-tool /absolute/path/to/secret-tool` if you have a known Guix store
