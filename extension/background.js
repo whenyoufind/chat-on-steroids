@@ -2152,7 +2152,7 @@ async function noteGeckoOpeningReceipt(id, tabId, conversationId) {
 // rendering surface as a new desktop chat. A competing command retries its
 // existing redeem, never creates another tab or receives permission to send.
 const commandPlacements = new Map();
-async function prepareGeckoCommand(id, source) {
+async function prepareGeckoCommand(id, source, earlyMarker) {
   if (!geckoOpeningSupported() || groupsAvailable() || !ownsDocument(source)) return true;
   // The new document can register before tabs.create/windows.create returns.
   // Do not hand its command out before the actual creation has recorded custody.
@@ -2165,8 +2165,16 @@ async function prepareGeckoCommand(id, source) {
       const url = new URL(tab.pendingUrl || tab.url || '');
       const original = new URL(custody.url);
       const query = url.searchParams.get('clf'), fragment = new URLSearchParams(url.hash.slice(1)).get('clf');
+      const markerMatches = (query || fragment) === id && (!query || !fragment || query === fragment);
+      // The isolated document_start script can retain the original root
+      // marker after ChatGPT cleans its URL. Only the creation's own current
+      // document may use that evidence; a different marker or route never can.
+      const originalQuery = original.searchParams.get('clf'), originalFragment = new URLSearchParams(original.hash.slice(1)).get('clf');
+      const cleaned = !query && !fragment && url.pathname === '/' && earlyMarker === id &&
+        custody.documentId === source.documentId && original.origin === 'https://chatgpt.com' &&
+        (originalQuery || originalFragment) === id && (!originalQuery || !originalFragment || originalQuery === originalFragment);
       return url.origin === 'https://chatgpt.com' && url.pathname === original.pathname &&
-        !conversationFromUrl(url.href) && (query || fragment) === id && (!query || !fragment || query === fragment);
+        !conversationFromUrl(url.href) && (markerMatches || cleaned);
     } catch { return false; }
   };
   const tab = await chrome.tabs.get(source.tab).catch(() => null);
@@ -5771,7 +5779,7 @@ const HANDLERS = {
     // Reserve the native surface BEFORE spending the app's redeem deadline,
     // durable command claim, send check or prompt construction. Queued pages
     // do not repeatedly claim their own work while another page is rendering.
-    if (!message.conversationId && !await prepareGeckoCommand(id, source)) {
+    if (!message.conversationId && !await prepareGeckoCommand(id, source, message.earlyOpeningMarker)) {
       if (commandMarkerId(id) && ownsDocument(source)) {
         geckoCommandWaiters.set(id, source);
         if (geckoCommandWaiters.size > 128) geckoCommandWaiters.delete(geckoCommandWaiters.keys().next().value);

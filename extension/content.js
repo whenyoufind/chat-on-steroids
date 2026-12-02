@@ -12664,6 +12664,7 @@
       type: 'redeem',
       id,
       client: RUN_ID,
+      ...(fromUrl && earlyOpeningMarker === id && location.pathname === '/' ? { earlyOpeningMarker: id } : {}),
       ...(fromUrl && OPENED_PROJECT_ENTRY ? { projectEntry: true } : {}),
       ...(openedConversation ? { conversationId: openedConversation } : {})
     };

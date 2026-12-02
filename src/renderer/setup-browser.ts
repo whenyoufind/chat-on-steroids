@@ -11,7 +11,7 @@ const icons = {
   brave: new URL('./browser-icons/brave.svg', import.meta.url).href,
   firefox: new URL('./browser-icons/firefox.svg', import.meta.url).href
 };
-const LABELS: Record<ExternalBrowser, string> = { chrome: 'Chrome', edge: 'Edge', brave: 'Brave', firefox: 'Firefox' };
+const LABELS: Record<ExternalBrowser, string> = { chrome: 'Chrome', edge: 'Edge', brave: 'Brave', firefox: 'Firefox / LibreWolf' };
 
 /** signedIn: ChatGPT surely has an account there. done adds that it is connected to this app. */
 type Login = { done: boolean; signedIn: boolean; text(): string };
@@ -126,14 +126,15 @@ export function initBrowserSetup(actions: {
     // permission): it can pair, but nothing could ever run on a ChatGPT page.
     const blocked = live && observation?.chatgptAccess === false;
     const buildProblem = live ? extensionBuildProblem(observation?.build) : null;
-    ready = state.bridge.running && state.bridge.paired && (live || proof !== null) && knownVersion && !outdated && !blocked && !buildProblem;
-    if (!steered) phase = ready ? 'location' : 'extension';
+    ready = state.bridge.running && state.bridge.paired && (live || proof !== null) && knownVersion && !outdated && !blocked;
+    // Let the user switch browsers even while the current companion's build needs attention.
+    if (!steered) phase = ready && !buildProblem ? 'location' : 'extension';
     const cos = browser === 'cos';
     $('browserExtensionStage').hidden = phase !== 'extension';
     $('browserLocationStage').hidden = phase !== 'location';
     $('browserPhaseExtension').setAttribute('aria-current', phase === 'extension' ? 'step' : 'false');
     $('browserPhaseLocation').setAttribute('aria-current', phase === 'location' ? 'step' : 'false');
-    $('browserPhaseExtension').classList.toggle('is-complete', ready);
+    $('browserPhaseExtension').classList.toggle('is-complete', ready && !buildProblem);
     $<HTMLButtonElement>('browserContinue').disabled = !ready;
     $('browserConnectionLost').hidden = ready;
     for (const segment of document.querySelectorAll<HTMLButtonElement>('[data-external-browser]')) {
@@ -155,15 +156,14 @@ export function initBrowserSetup(actions: {
     const label = LABELS[external];
     paintInstallSteps(label);
     ui($('setupExternalLabel'), 'textContent', () => t('Use {0} and your existing profile.', [label]));
-    ui($('extensionStatus'), 'textContent', () => ready ? (live ? t('Extension connected and up to date') : t('Extension installed and up to date'))
-      : blocked ? t('The extension may not open ChatGPT')
+    ui($('extensionStatus'), 'textContent', () => blocked ? t('The extension may not open ChatGPT')
       : buildProblem ? buildProblem.title
+      : ready ? (live ? t('Extension connected and up to date') : t('Extension installed and up to date'))
       : outdated ? t('Update your extension')
       : live && !knownVersion ? t('Extension version could not be verified')
       : t('Waiting for the browser extension'));
-    $('extensionStatusBox').dataset.tone = ready ? 'ok' : 'wait';
-    ui($('extensionSetupDetail'), 'textContent', () => ready ? ''
-      : !state.secureStorage?.available && state.secureStorage ? t('Secure credential storage is unavailable, so the extension cannot pair safely.')
+    $('extensionStatusBox').dataset.tone = ready && !buildProblem ? 'ok' : 'wait';
+    ui($('extensionSetupDetail'), 'textContent', () => !state.secureStorage?.available && state.secureStorage ? t('Secure credential storage is unavailable, so the extension cannot pair safely.')
       : !state.bridge.running ? t('Browser bridge could not start: {0}', [state.bridge.error ?? t('Not connected yet')])
       : blocked ? t('{0} keeps the extension off chatgpt.com. In the extension’s details, allow it on chatgpt.com (“Site access” in Chrome, Edge and Brave, “Permissions” in Firefox), then reload ChatGPT.', [label])
       : buildProblem ? buildProblem.detail
@@ -181,7 +181,7 @@ export function initBrowserSetup(actions: {
     button.querySelector('i')!.className = login.signedIn ? 'ico ph ph-sign-out' : 'ico ph ph-sign-in';
     ui(button.querySelector('span')!, 'textContent', () => login.signedIn ? t('Sign out of ChatGPT') : t('Sign in to ChatGPT'));
     // Done is a fact about the person's setup, not about which part of the step is on screen.
-    return { ready: ready && login.done, choosingLocation: phase === 'location' };
+    return { ready: ready && !buildProblem && login.done, choosingLocation: phase === 'location' };
   };
   const changePhase = (next: typeof phase): void => {
     if (next === 'location' && !ready) return;

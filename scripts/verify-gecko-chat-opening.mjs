@@ -17,6 +17,7 @@ import { stageFirefoxExtension } from './stage-firefox-extension.mjs';
 const count = Number(process.env.COS_GECKO_CASES || 20);
 assert(Number.isInteger(count) && count > 0 && count <= 100);
 const workerBatch = Number(process.env.COS_GECKO_WORKER_BATCH || (process.env.COS_GECKO_WORKERS === '1' ? 1 : 0));
+const earlyCleanup = process.env.COS_GECKO_WORKERS === '1' || process.env.COS_GECKO_EARLY_CLEANUP === '1';
 assert(Number.isInteger(workerBatch) && workerBatch >= 0 && workerBatch <= 16);
 const work = await mkdtemp(path.join(os.tmpdir(), 'cos-gecko-opening-'));
 const profile = path.join(work, 'profile'), extension = path.join(work, 'extension');
@@ -45,7 +46,7 @@ const server = http.createServer(async (req, res) => {
     const placement = active.find(item => !item.placedAt);
     if (placement) placement.placedAt = Date.now();
     answer = {
-      ok: true, background: true, backgroundPlacement: 'window',
+      ok: true, background: true, backgroundPlacement: 'window', workerWindow: workerBatch > 0,
       inputs: current && !current.done ? [{ id: current.id, conversationId: null }] : [],
       inputOpeningIds: current && !current.done ? [current.id] : [],
       inputSendingIds: current?.owner && !current.done ? [current.id] : [],
@@ -207,7 +208,7 @@ function provider(row) {
     editor.textContent = '';
   });
 }
-const html = row => `<!doctype html><html lang="en"><title>Isolated CoS provider</title>${workerMode ? "<script>history.replaceState(null,'','/')</script>" : ''}<body>
+const html = row => `<!doctype html><html lang="en"><title>Isolated CoS provider</title>${row.worker && earlyCleanup ? "<script>history.replaceState(null,'','/')</script>" : ''}<body>
 <main><div id="thread"></div><form><div id="prompt-textarea" contenteditable="true" role="textbox" style="min-height:30px"><p><br></p></div>
 <div data-testid="composer-trailing-actions"><button type="button" id="model" data-codex-intelligence-trigger>Model</button><button type="button" data-testid="send-button">Send</button></div></form></main>
 <script>(${provider.toString()})(${JSON.stringify(row)})</script></body></html>`;
@@ -254,7 +255,7 @@ try {
     const url = new URL(request.url);
     const row = cases.get(url.searchParams.get('cos-input') || url.searchParams.get('clf'));
     if (row) { row.loads++; row.context = message.params.context; }
-    const body = row ? html({ mode: row.mode, conversation: row.conversation, message: row.message })
+    const body = row ? html({ mode: row.mode, conversation: row.conversation, message: row.message, worker: row.worker })
       : url.pathname === '/api/auth/session' ? '{"user":{"name":"Fixture account"}}' : '{}';
     void bidi('network.provideResponse', { request: request.request, statusCode: 200,
       headers: [{ name: 'content-type', value: { type: 'string', value: row ? 'text/html; charset=utf-8' : 'application/json' } }],
@@ -314,6 +315,7 @@ try {
       row.success = !!row.ackedAt && !row.error && receiptProof && row.loads === 1 &&
         row.page?.sends === 1 && row.page.sentText === row.text &&
         (!row.worker || row.page.sentVisibility === 'visible') &&
+        (!row.worker || !earlyCleanup || row.page.markerCleaned) &&
         row.page.sentEffort === (row.effort === 'high' ? 'extended' : 'standard') &&
         row.windowRestored && userWindowUnchanged && row.baselineContextsUnchanged &&
         row.page.toggles === (row.effort === 'high' ? 1 : 0);

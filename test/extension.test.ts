@@ -3899,7 +3899,7 @@ describe('worker settings authority', () => {
 describe('extension command delivery', () => {
   const paired = { port: 8765, token: 'paired-token' };
 
-  it('serializes Gecko worker and resume rendering in the owned window until the send receipt', async () => {
+  it.each([false, true])('serializes Gecko worker and resume rendering until the receipt (cleaned marker: %s)', async cleaned => {
     const window = { id: 7, type: 'normal', state: 'minimized', focused: false };
     const tabs = [
       { id: 71, windowId: 7, url: 'https://chatgpt.com/?clf=cmd-a#clf=cmd-a', active: false },
@@ -3930,7 +3930,15 @@ describe('extension command delivery', () => {
       return { id, ...properties };
     });
     worker.windowsUpdate.mockImplementation(async (_id, properties) => Object.assign(window, properties));
-    const redeem = (id: string, tab: number) => worker.send({ type: 'redeem', id, client: `page-${tab}` }, tab);
+    if (cleaned) {
+      // Capture before URL cleanup in the current document. A different
+      // marker or a missing capture must not borrow the render surface.
+      tabs[0]!.url = 'https://chatgpt.com/';
+      expect(await worker.send({ type: 'redeem', id: 'cmd-a', client: 'page-71' }, 71)).toMatchObject({ ok: false, error: 'rendering_busy' });
+      expect(await worker.send({ type: 'redeem', id: 'cmd-a', client: 'page-71', earlyOpeningMarker: 'cmd-b' }, 71)).toMatchObject({ ok: false, error: 'rendering_busy' });
+      expect(redeemed).toEqual([]);
+    }
+    const redeem = (id: string, tab: number) => worker.send({ type: 'redeem', id, client: `page-${tab}`, ...(cleaned && tab === 71 ? { earlyOpeningMarker: id } : {}) }, tab);
     expect(await redeem('cmd-a', 71)).toMatchObject({ ok: true, command: { id: 'cmd-a' } });
     expect(window.state).toBe('normal');
     expect(tabs[0]!.active).toBe(true);

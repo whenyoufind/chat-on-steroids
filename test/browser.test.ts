@@ -63,6 +63,21 @@ describe('browser-backed ChatGPT commands', () => {
     result.stdout = 'init\nGoogle Chrome\n';
     expect(await isPreferredBrowserRunning('linux', undefined, 'firefox', ps)).toBe(false);
   });
+  it('launches LibreWolf in the Firefox family and detects its process on Linux', async () => {
+    const executable = '/guix-profile/bin/librewolf';
+    const url = 'https://chatgpt.com/?cos-model-catalog=selected';
+    const launch = vi.fn(async () => ({ pid: 123 }));
+    const probe = async () => ({
+      stdout: 'init\nlibrewolf\n', stderr: '', exitCode: 0, timedOut: false, truncated: false, durationMs: 1
+    });
+    expect(await openInPreferredBrowser(url, {
+      browser: 'firefox', platform: 'linux', env: { PATH: '/guix-profile/bin' },
+      usable: candidate => candidate === executable, launch, backgroundStartup: true
+    })).toBe(executable);
+    expect(launch).toHaveBeenCalledWith(executable, [url], path.posix.dirname(executable));
+    expect(await isPreferredBrowserRunning('linux', undefined, 'firefox', probe)).toBe(true);
+    expect(await isPreferredBrowserRunning('linux', undefined, 'chrome', probe)).toBe(false);
+  });
   it('does not open a different family when the selected sign-in browser is missing', async () => {
     const launch = vi.fn(async () => ({ pid: 123 }));
     await expect(openBrowserSignIn('brave', { platform: 'win32', env: { ProgramFiles: 'C:\\Program Files' },
