@@ -1,4 +1,11 @@
 {
+  "Delivery recovery": "Delivery recovery",
+  "No delivery issues.": "No delivery issues.",
+  "Delivery was not confirmed. Open the retained message and mark it reviewed after checking Telegram.": "Delivery was not confirmed. Open the retained message and mark it reviewed after checking Telegram.",
+  "Part {0}": "Part {0}",
+  "Mark as reviewed": "Mark as reviewed",
+  "Retained message is unavailable. Check History in CoS.": "Retained message is unavailable. Check History in CoS.",
+  "Recovered message": "Recovered message",
   "No recorded history.": "No recorded history.",
   "Worker command unavailable.": "Worker command unavailable.",
   "Stop worker": "Stop worker",

@@ -1,4 +1,11 @@
 {
+  "Delivery recovery": "Восстановление доставки",
+  "No delivery issues.": "Нет проблем с доставкой.",
+  "Delivery was not confirmed. Open the retained message and mark it reviewed after checking Telegram.": "Доставка не подтверждена. Откройте сохранённое сообщение и отметьте его проверенным после сверки с Telegram.",
+  "Part {0}": "Часть {0}",
+  "Mark as reviewed": "Отметить проверенным",
+  "Retained message is unavailable. Check History in CoS.": "Сохранённое сообщение недоступно. Проверьте историю CoS.",
+  "Recovered message": "Восстановленное сообщение",
   "No recorded history.": "Нет записанной истории.",
   "Worker command unavailable.": "Команда для воркера недоступна.",
   "Stop worker": "Остановить воркера",

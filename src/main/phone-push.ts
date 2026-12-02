@@ -44,7 +44,7 @@ export interface PhonePushDeps {
   post(url: string, body: string, headers: Record<string, string>): Promise<{ ok: boolean; status: number }>;
   log(line: string): void;
   /** The linked Telegram bot (#1934), when there is one: a second destination under the same rules. */
-  telegram?(): { send(text: string, about?: { sessionId?: string; cardId?: string; details?: boolean }): Promise<boolean> } | null;
+  telegram?(): { send(text: string, about?: { sessionId?: string; cardId?: string; details?: boolean; nativeText?: string }): Promise<boolean> } | null;
 }
 
 const TOPIC = /^[-_A-Za-z0-9]{1,64}$/;
@@ -171,7 +171,7 @@ export function createPhonePush(deps: PhonePushDeps) {
         // About which chat, so a reply acts on it; Deny under an approval (#1934, phase 2 2026-10-31).
         const approval = event.kind === 'needs-you' ? event.approval : undefined;
         const sessionId = approval?.sessionId ?? event.sessionId;
-        const sent = await telegram.send(text, sessionId || settings.includeDetails ? { sessionId, ...(approval ? { cardId: approval.cardId } : {}), ...(settings.includeDetails ? { details: true } : {}) } : undefined).catch(() => false);
+        const sent = await telegram.send(text, sessionId || settings.includeDetails ? { sessionId, ...(approval ? { cardId: approval.cardId } : {}), ...(settings.includeDetails ? { details: true, ...(event.kind === 'finished' ? { nativeText: message(event, false).message } : {}) } : {}) } : undefined).catch(() => false);
         deps.log(sent ? `phone push: sent "${name}" to Telegram${event.approval && event.kind === 'needs-you' ? ' with Deny' : ''}` : `phone push: "${name}" did not reach Telegram`);
         return sent;
       })() : Promise.resolve(null);

@@ -238,7 +238,7 @@ export async function disconnectTelegram(): Promise<void> {
 }
 
 /** The linked bot as a phone notification destination, or null. */
-export function telegramDestination(): { send(text: string, about?: { sessionId?: string; cardId?: string; details?: boolean }): Promise<boolean> } | null {
+export function telegramDestination(): { send(text: string, about?: { sessionId?: string; cardId?: string; details?: boolean; nativeText?: string }): Promise<boolean> } | null {
   return bot && link ? bot : null;
 }
 

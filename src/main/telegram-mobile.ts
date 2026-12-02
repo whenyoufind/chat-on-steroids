@@ -4,6 +4,7 @@ import { isReasoningEffort, type ReasoningEffort } from '../shared/session.js';
 import type { InputArgs, InputEntry } from './session/input.js';
 import type { InputAttachment } from '../shared/input.js';
 import { redactSecretText } from './redaction.js';
+import type { TopicMessageRef } from './telegram-transcript.js';
 import type { TelegramLink } from './telegram.js';
 
 export type MobileSelection = { model: string; reasoningEffort: ReasoningEffort };
@@ -18,6 +19,9 @@ export type MobileResult = 'sent' | 'queued' | 'off' | 'refused' | 'failed' | 'd
 export type MobileWorker = { id: string; runId: string; label: string; state: string; allocationId?: string; turnId?: string; conversationId?: string };
 export interface MobileBackend {
   history?(id: string): Promise<string>;
+  historyPage?(id: string, before?: number): Promise<{ text: string; before?: number; anchor?: number }>;
+  activity?(id: string): Promise<string>;
+  recovery?(id: string, ref: TopicMessageRef): Promise<string | null>;
   setAutomation?(id: string, mode: 'off' | 'goal' | 'loop', current: () => boolean): Promise<boolean>;
   workers?(id: string): Promise<MobileWorker[]>;
   stopWorker?(id: string, worker: MobileWorker, current: () => boolean): Promise<boolean>;
@@ -28,7 +32,6 @@ export interface MobileBackend {
   send(input: MobileSend, current: () => boolean, download: (file: MobileFile) => Promise<Uint8Array>): Promise<MobileResult>;
   plan(id: string): Promise<{ step: string; status: 'pending' | 'in_progress' | 'completed' }[]>;
   progress(id: string): Promise<{ activity?: string; queued: number; issue?: boolean; model?: string; turnId?: string; opening?: 'pending' | 'sent' | 'failed' | 'unknown' }>;
-  partial(id: string): Promise<{ turnId: string; text: string } | null>;
   images(id: string): Promise<MobileAsset[]>;
   image(id: string, assetId: string): Promise<{ name: string; bytes: Uint8Array } | null>;
 }
@@ -53,15 +56,6 @@ export function mobileInputId(link: TelegramLink, messageId: number): string {
 export function mobileText(text: string): string {
   return redactSecretText(text).replace(/\b\d{5,15}:[A-Za-z0-9_-]{30,64}\b/g, '[redacted]')
     .replace(/\b([A-Z_]*(?:TOKEN|PASSWORD|SECRET|API_KEY)[A-Z_]*)\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, '$1=[redacted]');
-}
-export function mobileInlineAnswer(text: string, hint: string): string {
-  const clean = mobileText(text);
-  return clean.length <= 15600 ? clean : clean.slice(0, 15200).replace(/[\uD800-\uDBFF]$/u, '') + '\n…\n' + hint;
-}
-/** Hold the unfinished token at the streaming boundary; final text is sanitized separately. */
-export function mobileDraftText(text: string): string {
-  const safe = mobileText(text);
-  return safe.replace(/(?:sk-[A-Za-z0-9_-]*|gh[pousr]_[A-Za-z0-9_]*|github_pat_[A-Za-z0-9_]*|\d{5,15}:[A-Za-z0-9_-]*|Bearer\s+[^\s]*)$/i, '[redacted]');
 }
 export const MOBILE_FILE_LIMIT = 20 * 1024 * 1024;
 

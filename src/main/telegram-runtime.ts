@@ -1,6 +1,6 @@
 import { acceptAgentMutation, measureSleepingWorkers } from './agent-admission.js';
 import { statusForCaller, stageMessages, requestWorkerRevivals } from './agents.js';
-import { projectTopicEvent, topicImageAssets, topicImageExtension } from './telegram-transcript.js';
+import { projectTopicEvent, hydrateTopicEvent, matchesTopicMessage, projectTopicActivity, topicHistoryText, topicImageAssets, topicImageExtension } from './telegram-transcript.js';
 import { submitMobile, type MobileWorker } from './telegram-mobile.js';
 import { stageInputAttachment } from './session/input-attachments.js';
 import { listProjects, projectWorkspace } from './projects.js';
@@ -48,20 +48,18 @@ export async function startTelegramRuntime(options: { fetch: (url: string, init:
     if (!session) return null;
     const [answer] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event => event.kind === 'assistant_message' && event.final && !event.retracted });
     if (answer?.kind !== 'assistant_message') return null;
-    const text = answer.message.assetId ? await readOverflowText(id, answer.message.assetId) ?? answer.message.text : answer.message.text;
-    return await sameTelegramSession(id, session.conversationId) ? text : null;
+    const row = await hydrateTopicEvent(answer, asset => readOverflowText(id, asset));
+    return !row.incomplete && await sameTelegramSession(id, session.conversationId) ? row.text ?? null : null;
   };
   try { await startTelegram({
     fileFetch: options.fetch,
-    transcript: async (id, from) => {
+    transcript: async (id, from, since = 0, target) => {
       const session = await telegramOwnedSession(id);
       if (!session) return [];
-      const events = await readEvents(id, { from, limit: 128, kinds: ['user_message', 'assistant_message'] });
-      const projected = await Promise.all(events.map(async event => {
-        const row = projectTopicEvent(event);
-        // Keep the live mirror bounded; full retained text is available through export.
-        return row;
-      }));
+      const events = target
+        ? await readRecentEvents(id, 1, { before: Infinity, kinds: ['user_message', 'assistant_message'], acceptEvent: event => matchesTopicMessage(target, projectTopicEvent(event, true)) })
+        : await readEvents(id, { from, limit: 128, kinds: ['user_message', 'assistant_message'] });
+      const projected = await Promise.all(events.map(event => hydrateTopicEvent(event, asset => readOverflowText(id, asset), false, since)));
       return await sameTelegramSession(id, session.conversationId) ? projected : [];
     },
     mobile: {
@@ -78,15 +76,34 @@ export async function startTelegramRuntime(options: { fetch: (url: string, init:
         if (!session) return '';
         const events = await readRecentEvents(id, 100, { kinds: ['user_message', 'assistant_message'], acceptEvent: event =>
           projectTopicEvent(event, true).kind !== 'skip' });
-        const rows = await Promise.all(events.map(async event => {
-          const row = projectTopicEvent(event, true);
-          if (row.kind === 'assistant' && event.kind === 'assistant_message' && event.message.assetId) {
-            row.text = await readOverflowText(id, event.message.assetId).catch(() => null) ?? row.text;
-          }
-          return row;
-        }));
+        const rows = await Promise.all(events.map(event => hydrateTopicEvent(event, asset => readOverflowText(id, asset), true)));
         if (!await sameTelegramSession(id, session.conversationId)) return '';
-        return rows.filter(row => row.text).map(row => (row.kind === 'user' ? 'CoS: ' : 'ChatGPT: ') + row.text).join('\n\n');
+        return topicHistoryText(rows);
+      },
+      historyPage: async (id, before) => {
+        const session = await telegramOwnedSession(id);
+        if (!session) return { text: '' };
+        const events = await readRecentEvents(id, 20, { before: before ?? Infinity, orderByOrigin: true, kinds: ['user_message', 'assistant_message'],
+          acceptEvent: event => projectTopicEvent(event, true).kind !== 'skip' });
+        const rows = await Promise.all(events.map(event => hydrateTopicEvent(event, asset => readOverflowText(id, asset), true)));
+        if (!await sameTelegramSession(id, session.conversationId)) return { text: '' };
+        return { text: topicHistoryText(rows), ...(rows.length ? { anchor: before ?? Math.max(...rows.map(row => row.origin)) + 1 } : {}), ...(rows.length === 20 ? { before: Math.min(...rows.map(row => row.origin)) } : {}) };
+      },
+      recovery: async (id, ref) => {
+        const session = await telegramOwnedSession(id);
+        if (!session) return null;
+        const [event] = await readRecentEvents(id, 1, { before: Infinity, kinds: ['user_message', 'assistant_message'],
+          acceptEvent: event => { const row = projectTopicEvent(event, true); return row.kind !== 'skip' && matchesTopicMessage(ref, row); } });
+        if (!event) return null;
+        const row = await hydrateTopicEvent(event, asset => readOverflowText(id, asset), true);
+        return !row.incomplete && await sameTelegramSession(id, session.conversationId) ? row.text ?? null : null;
+      },
+      activity: async id => {
+        const session = await telegramOwnedSession(id);
+        if (!session) return '';
+        const events = await readRecentEvents(id, 40, { kinds: ['tool_call', 'page_tool'], acceptEvent: event => projectTopicActivity(event) !== null });
+        if (!await sameTelegramSession(id, session.conversationId)) return '';
+        return events.map(projectTopicActivity).filter(Boolean).join('\n');
       },
       workers: async id => {
         const session = await telegramOwnedSession(id);
@@ -174,16 +191,6 @@ export async function startTelegramRuntime(options: { fetch: (url: string, init:
           ...(model ? { model: (telegramModels().find(m => m.id === model.model)?.label ?? model.model) + (model.reasoningEffort ? ' · ' + model.reasoningEffort : '') } : {}),
           ...(turnId ? { turnId } : {}) };
       },
-      partial: async id => {
-        const session = await getSession(id);
-        if (!session?.conversationId || !session.activeTurnId || session.origin?.kind === 'worker' || session.origin?.kind === 'helper') return null;
-        const turnId = session.activeTurnId;
-        const [part] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event =>
-          event.kind === 'assistant_message' && event.turnId === turnId && event.state === 'streaming' && !event.final && !event.retracted });
-        const current = await telegramOwnedSession(id);
-        return part?.kind === 'assistant_message' && current?.conversationId === session.conversationId && current.activeTurnId === turnId
-          ? { turnId, text: part.message.text } : null;
-      },
       images: async id => (await recordedTelegramImages(id)).map((asset, i) => ({ id: asset.id, name: 'Image ' + (i + 1) + topicImageExtension(asset) })),
       image: async (id, assetId) => {
         const session = await telegramOwnedSession(id);
@@ -210,8 +217,10 @@ export async function startTelegramRuntime(options: { fetch: (url: string, init:
           current.origin?.kind === 'worker' || current.origin?.kind === 'helper') return null;
       const [recorded] = await readRecentEvents(id, 1, { kinds: ['assistant_message'], acceptEvent: event =>
         event.kind === 'assistant_message' && event.messageId === answer.messageId && event.final && !event.retracted });
-      const full = recorded?.kind === 'assistant_message' && recorded.message.assetId
-        ? await readOverflowText(id, recorded.message.assetId) ?? answer.text : answer.text;
+      if (!recorded || recorded.kind !== 'assistant_message') return null;
+      const row = await hydrateTopicEvent(recorded, asset => readOverflowText(id, asset));
+      if (row.incomplete) return null;
+      const full = recorded.message.assetId ? row.text ?? answer.text : answer.text;
       const latest = await telegramOwnedSession(id);
       if (latest?.conversationId !== session.conversationId || latest.activeTurnId || latest.lastTurnEndAt !== end || latest.lastTurnOutcome !== 'completed') return null;
       return { id: answer.messageId, text: full };

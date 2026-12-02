@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createTelegram, isTelegramToken, type TelegramLink, type TelegramReply } from '../src/main/telegram.js';
+import { createTelegram, isTelegramToken, type TelegramLink, type TelegramReply, type TelegramDeps } from '../src/main/telegram.js';
 import type { MobileBackend, MobileResult, MobileSend } from '../src/main/telegram-mobile.js';
 import { statusChatsFrom, telegramStatus } from '../src/main/telegram-status.js';
 
@@ -7,7 +7,7 @@ const TOKEN = '123456789:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ1';
 const ME = 4242, STRANGER = 777;
 
 /** A scripted Telegram: getUpdates hands out what tests queue, then waits like a long poll. */
-function fakeTelegram(options: { token?: string | null; link?: TelegramLink | null; now?: () => number; topicState?: { value: unknown }; mobile?: MobileBackend } = {}) {
+function fakeTelegram(options: { token?: string | null; link?: TelegramLink | null; now?: () => number; topicState?: { value: unknown }; mobile?: MobileBackend; transcript?: TelegramDeps['transcript'] } = {}) {
   const calls: Array<{ method: string; params: Record<string, any> }> = [];
   const batches: Array<TelegramReply | Error> = [];
   let waiting: ((reply: TelegramReply | Error) => void) | null = null;
@@ -65,7 +65,7 @@ function fakeTelegram(options: { token?: string | null; link?: TelegramLink | nu
     details,
     chats,
     lastAnswer,
-    completedAnswer,
+    completedAnswer, transcript: options.transcript,
     deny,
     targets,
     act,
@@ -752,7 +752,6 @@ function fakeMobile() {
     }),
     plan: vi.fn(async () => [{ step: 'Run tests', status: 'completed' as const }, { step: 'Build', status: 'in_progress' as const }]),
     progress: vi.fn(async (_id: string) => ({ queued: 2, activity: 'Testing', model: 'Observed model', turnId: 'turn-exact' })),
-    partial: vi.fn(async (_id: string): Promise<{ turnId: string; text: string } | null> => null),
     images: vi.fn(async (_id: string) => [{ id: 'recorded-asset', name: 'Image 1.png' }]),
     image: vi.fn(async (_id: string, _asset: string) => ({ name: 'image.png', bytes: new Uint8Array([1, 2, 3]) }))
   } satisfies MobileBackend;
@@ -888,6 +887,9 @@ describe('mobile native-topic workflow', () => {
     await t.settled();
     expect(backend.messageWorker).toHaveBeenCalledTimes(1);
     await press(t, 'mobile:history', 2001);
+    expect(t.sent('editMessageText').at(-1)?.text).toContain('Retained transcript');
+    expect(t.upload).not.toHaveBeenCalled();
+    await press(t, button(t, 'History (.txt)'), 2001);
     expect(t.upload).toHaveBeenCalledWith(2001, 'history.txt', Buffer.from('Retained transcript'), expect.any(Function));
     t.details.mockReturnValue(false);
     await press(t, 'mobile:history', 2001);
@@ -913,39 +915,144 @@ describe('mobile native-topic workflow', () => {
     await t.settled();
     expect(backend.send).toHaveBeenCalledTimes(1);
   });
-  it('streams distinct native drafts per active topic and persists final answers without duplication', async () => {
+  it('sends only completed answers in their own topics, even while other chats are working', async () => {
     let now = Date.now();
     const { backend } = fakeMobile();
     const t = current = fakeTelegram({ link: linked(), topicState: { value: null }, mobile: backend, now: () => now });
     t.details.mockReturnValue(true);
     t.chats.mockResolvedValue([chat('a'), chat('b')]);
-    backend.partial.mockImplementation(async id => ({ turnId: 'turn-' + id, text: 'Visible ' + id }));
     t.bot.start();
     t.queue(t.message(ME, '/topics'));
     await t.settled();
     await t.bot.mirrorCompleted();
-    const drafts = t.sent('sendMessageDraft');
-    expect(drafts).toHaveLength(2);
-    expect(drafts.map(d => d.message_thread_id)).toEqual([2001, 2002]);
-    expect(drafts[0]!.draft_id).not.toBe(drafts[1]!.draft_id);
-    now += 1000;
-    await t.bot.mirrorCompleted(['a']);
-    expect(t.sent('sendMessageDraft')).toHaveLength(2);
-    now += 3000;
-    backend.partial.mockImplementation(async id => ({ turnId: 'turn-' + id, text: 'Visible expanded ' + id + ' sk-incomplete' }));
-    await t.bot.mirrorCompleted(['a']);
-    expect(t.sent('sendMessageDraft').at(-1)).toMatchObject({ message_thread_id: 2001, draft_id: drafts[0]!.draft_id, text: 'Visible expanded a [redacted]' });
+    expect(t.sent('sendMessageDraft')).toHaveLength(0);
+    expect(t.sent().some(m => m.text.startsWith('Visible '))).toBe(false);
     const end = ++now;
-    t.chats.mockResolvedValue([chat('a', { working: false, completedEnd: end }), chat('b')]);
-    t.completedAnswer.mockResolvedValue({ id: 'final-a', text: 'Done a' });
-    await t.bot.mirrorCompleted(['a']);
-    await t.bot.mirrorCompleted(['a']);
+    t.chats.mockResolvedValue([chat('a', { working: false, completedEnd: end }), chat('b', { working: false, completedEnd: end })]);
+    t.completedAnswer.mockImplementation(async id => ({ id: 'final-' + id, text: 'Done ' + id }));
+    await t.bot.mirrorCompleted();
+    await t.bot.mirrorCompleted();
     expect(t.sent().filter(m => m.text === 'Done a')).toEqual([expect.objectContaining({ message_thread_id: 2001, disable_notification: true })]);
+    expect(t.sent().filter(m => m.text === 'Done b')).toEqual([expect.objectContaining({ message_thread_id: 2002, disable_notification: true })]);
     t.details.mockReturnValue(false);
     now += 3000;
     const before = t.sent('sendMessageDraft').length;
     await t.bot.mirrorCompleted(['b']);
     expect(t.sent('sendMessageDraft')).toHaveLength(before);
+  });
+
+  it('never edits an ordinary transcript message when opening controls from an old panel', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.details.mockReturnValue(true);
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start(); t.queue(t.message(ME, '/topics')); await t.settled();
+    const panel = (topicState.value as any).rows[0].panelId;
+    t.queue(t.button(ME, 'mobile:plan', { message_thread_id: 2001, message_id: 99999 }));
+    await t.settled();
+    expect(t.sent('editMessageText').at(-1)?.message_id).toBe(panel);
+    expect(t.sent('editMessageText').some(m => m.message_id === 99999)).toBe(false);
+  });
+
+  it('does not repeat a finished answer preview inside a native transcript topic', async () => {
+    const { backend } = fakeMobile();
+    const t = current = fakeTelegram({ link: linked(), topicState: { value: null }, mobile: backend, transcript: async () => [] });
+    t.details.mockReturnValue(true); t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start(); t.queue(t.message(ME, '/topics')); await t.settled();
+    expect(await t.bot.send('Finished. This is the answer preview', { sessionId: 'a', details: true, nativeText: 'Finished.' })).toBe(true);
+    expect(t.sent().at(-1)).toMatchObject({ text: 'Finished.', message_thread_id: 2001 });
+  });
+  it('uses the recorded General panel, never the callback message as an edit target', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.details.mockReturnValue(true);
+    t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start(); t.queue(t.message(ME, '/topics')); await t.settled();
+    const panel = (topicState.value as any).generalPanelId;
+    expect(panel).toBeGreaterThan(0);
+    t.queue(t.button(ME, 'mobile:projects', { message_id: 99999 }));
+    await t.settled();
+    expect(t.sent('editMessageText').at(-1)?.message_id).toBe(panel);
+    expect(t.sent('editMessageText').some(m => m.message_id === 99999)).toBe(false);
+  });
+
+  it('offers the exact unresolved answer in a recovery panel without repeating the transcript', async () => {
+    const { backend } = fakeMobile();
+    const recovery = vi.fn(async () => 'Original retained answer');
+    const topicState = { value: null as unknown };
+    let now = Date.now();
+    const events = new Map<string, any[]>();
+    const t = current = fakeTelegram({ link: linked(), topicState, mobile: { ...backend, recovery }, now: () => now,
+      transcript: async (id, from) => (events.get(id) ?? []).filter(e => e.seq >= from) });
+    t.details.mockReturnValue(true);
+    t.chats.mockResolvedValue([chat('a'), chat('b')]);
+    t.bot.start(); t.queue(t.message(ME, '/topics')); await t.settled();
+    const send = t.replies.sendMessage!;
+    t.replies.sendMessage = params => { if (params.text === 'Original retained answer') throw new Error('lost receipt'); return send(params); };
+    events.set('a', [{ seq: 1, origin: 1, time: ++now, kind: 'assistant', keys: ['assistant:provider:original'], text: 'Original retained answer' }]);
+    await t.bot.mirrorCompleted(['a']);
+    t.replies.sendMessage = send;
+    now += 10_000;
+    events.get('a')!.push({ seq: 2, origin: 2, time: now, kind: 'assistant', text: 'Later answer' });
+    await t.bot.mirrorCompleted(['a']);
+    await press(t, 'mobile:recovery', 2001);
+    const issue = t.sent('editMessageText').at(-1)?.reply_markup.inline_keyboard.flat().find((b: any) => b.text.startsWith('⚠ '));
+    expect(issue).toBeDefined();
+    await press(t, issue.callback_data, 2002);
+    expect(recovery).not.toHaveBeenCalled();
+    await press(t, issue.callback_data, 2001);
+    expect(recovery).toHaveBeenCalledWith('a', expect.objectContaining({ origin: 1, keys: ['assistant:provider:original'] }));
+    expect(t.sent('editMessageText').at(-1)?.text).toContain('Original retained answer');
+    await press(t, button(t, 'Mark as reviewed'), 2001);
+    expect((topicState.value as any).rows.find((r: any) => r.sessionId === 'a').transcript.issues).toEqual([]);
+    expect(t.sent().filter(m => m.text === 'Original retained answer')).toHaveLength(1);
+    expect(t.sent().filter(m => m.text === 'Later answer')).toHaveLength(1);
+  });
+
+  it('drains six native transcript streams concurrently with repeated completion events', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    let now = Date.now();
+    const events = new Map<string, any[]>();
+    const t = current = fakeTelegram({ link: linked(), topicState, mobile: backend, now: () => now,
+      transcript: async (id, from) => (events.get(id) ?? []).filter(e => e.seq >= from).slice(0, 128) });
+    t.details.mockReturnValue(true);
+    const ids = Array.from({ length: 6 }, (_, i) => 'chat-' + i);
+    t.chats.mockResolvedValue(ids.map(id => chat(id)));
+    t.bot.start(); t.queue(t.message(ME, '/topics')); await t.settled();
+    now += 1000;
+    for (const id of ids) events.set(id, [{ seq: 1, origin: 1, time: now, kind: 'skip' },
+      { seq: 2, origin: 2, time: now, kind: 'assistant', keys: ['assistant:provider:' + id], text: id + ' ' + 'x'.repeat(16000) }]);
+    await Promise.all(Array.from({ length: 20 }, () => t.bot.mirrorCompleted(ids)));
+    const rows = (topicState.value as any).rows;
+    for (const id of ids) {
+      const row = rows.find((r: any) => r.sessionId === id);
+      const answers = t.sent().filter(m => m.message_thread_id === row.thread && (m.text.startsWith(id + ' ') || /^x+$/.test(m.text)));
+      expect(answers.map(m => m.text).join('')).toBe(id + ' ' + 'x'.repeat(16000));
+      expect(answers).toHaveLength(5);
+    }
+    await t.bot.mirrorCompleted();
+    expect(t.sent().filter(m => m.text.startsWith('chat-') || /^x+$/.test(m.text))).toHaveLength(30);
+  });
+
+  it('keeps history navigation anchored when new answers arrive and allows returning to the newer page', async () => {
+    const { backend } = fakeMobile();
+    const historyPage = vi.fn(async (_id: string, before?: number) => before === 20
+      ? { text: 'Older record', anchor: 20 }
+      : before === 40 ? { text: 'Original recent record', before: 20, anchor: 40 }
+      : { text: 'Original recent record', before: 20, anchor: 40 });
+    const t = current = fakeTelegram({ link: linked(), topicState: { value: null }, mobile: { ...backend, historyPage } });
+    t.details.mockReturnValue(true); t.chats.mockResolvedValue([chat('a')]);
+    t.bot.start(); t.queue(t.message(ME, '/topics')); await t.settled();
+    await press(t, 'mobile:history', 2001);
+    expect(t.sent('editMessageText').at(-1)?.text).toContain('Original recent record');
+    await press(t, button(t, '← History'), 2001);
+    expect(t.sent('editMessageText').at(-1)?.text).toContain('Older record');
+    await press(t, button(t, 'Next →'), 2001);
+    expect(historyPage).toHaveBeenLastCalledWith('a', 40);
+    expect(t.sent('editMessageText').at(-1)?.text).toContain('Original recent record');
   });
 
   it('accepts a single document or photo in its exact thread and exports only the selected recorded asset or answer', async () => {
@@ -1143,17 +1250,18 @@ describe('mobile native-topic workflow', () => {
     expect(backend.send.mock.calls[1]![0]).toMatchObject({ sessionId: draft.sessionId, opening: false });
   });
 
-  it('retires a definitely missing streaming topic but does not automatically recreate it', async () => {
+  it('retires a definitely missing topic on final delivery but does not automatically recreate it', async () => {
     const { backend } = fakeMobile();
     const topicState = { value: null as unknown };
     const t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
     t.chats.mockResolvedValue([chat('a')]);
     t.details.mockReturnValue(true);
-    backend.partial.mockResolvedValue({ turnId: 'turn-a', text: 'Streaming' });
-    t.replies.sendMessageDraft = () => ({ ok: false, error_code: 400, description: 'Bad Request: message thread not found' });
     t.bot.start();
     t.queue(t.message(ME, '/topics'));
     await t.settled();
+    t.chats.mockResolvedValue([chat('a', { working: false, completedEnd: Date.now() + 10000 })]);
+    t.completedAnswer.mockResolvedValue({ id: 'final', text: 'Completed' });
+    t.replies.sendMessage = () => ({ ok: false, error_code: 400, description: 'Bad Request: message thread not found' });
     await t.bot.mirrorCompleted();
     expect((topicState.value as any).rows[0]).toMatchObject({ sessionId: 'a', thread: null, missing: true });
     await t.bot.mirrorCompleted();

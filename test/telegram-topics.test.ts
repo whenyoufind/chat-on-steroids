@@ -40,6 +40,142 @@ function harness(initial: unknown = null) {
   };
 }
 describe('incremental native topic transcript', () => {
+  it('does not deliver the same provider message again when its recording origin changes', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats);
+    h.events.set('active', [event(1, 'assistant', 'Answer', { keys: ['assistant:provider:one'] })]);
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    h.events.set('active', [event(20, 'assistant', 'Answer', { keys: ['assistant:provider:one'] }),
+      event(21, 'assistant', 'Answer', { keys: ['assistant:provider:two'] })]);
+    await h.topics().mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage').map(x => x.text)).toEqual(['Answer', 'Answer']);
+  });
+  it('delivers every chunk of a long final across bounded passes and never replays it', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats);
+    const text = 'abcdefghij'.repeat(4800);
+    h.events.set('active', [event(1, 'assistant', text)]);
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage').length).toBeLessThan(10);
+    for (let i = 0; i < 10; i++) await h.topics().mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage').map(x => x.text).join('')).toBe(text);
+    expect(h.sent('sendMessage')).toHaveLength(topicAnswerParts(text).length);
+  });
+  it('finishes the known unsent suffix after an ambiguous chunk without replaying that chunk', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats);
+    const text = 'a'.repeat(3900) + 'b'.repeat(3900) + 'c'.repeat(3900);
+    h.events.set('active', [event(1, 'assistant', text)]);
+    let attempts = 0;
+    h.setApi(method => { if (method === 'sendMessage' && ++attempts === 2) throw new Error('lost receipt'); });
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    h.setApi(undefined);
+    await h.topics().mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage').map(x => x.text)).toEqual(topicAnswerParts(text));
+  });
+  it('persists uncertainty for an exact message across restart, without replaying it', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats);
+    h.events.set('active', [event(1, 'assistant', 'First answer', { keys: ['assistant:provider:one'] })]);
+    h.setApi(method => { if (method === 'sendMessage') throw new Error('lost receipt'); });
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    h.setApi(undefined);
+    const restarted = h.topics();
+    h.events.get('active')!.push(event(2, 'assistant', 'Later answer'));
+    await restarted.mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage').map(x => x.text)).toEqual(['First answer', 'Later answer']);
+    expect(restarted.binding(21)?.transcript?.issues).toEqual([expect.objectContaining({ origin: 1, keys: ['assistant:provider:one'], part: 0, reason: 'uncertain' })]);
+    expect(await restarted.ackIssue(21, 1, 0)).toBe(true);
+    expect(h.topics().binding(21)?.transcript?.issues).toEqual([]);
+  });
+  it('recovers a partial response whose canonical revision moved beyond the next bounded page', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats);
+    const text = 'a'.repeat(3900 * 5);
+    const key = 'assistant:provider:one';
+    h.events.set('active', [event(1, 'assistant', text, { keys: [key] })]);
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    const later = Array.from({ length: 130 }, (_, i) => event(i + 2, 'skip', ''));
+    h.events.set('active', [...later, event(200, 'assistant', text, { origin: 1, keys: [key] })]);
+    const read = async (id: string, from: number, _since?: number, target?: { origin: number; keys?: string[] }) =>
+      (h.events.get(id) ?? []).filter(e => target ? e.origin === target.origin : e.seq >= from).slice(0, 128);
+    await topics.mirrorTranscript(h.chats[0]!, read);
+    await topics.mirrorTranscript(h.chats[0]!, read);
+    expect(h.sent('sendMessage').map(x => x.text)).toEqual(topicAnswerParts(text));
+    expect(topics.binding(21)?.transcript?.issues ?? []).toEqual([]);
+  });
+  it('retains a recovery issue when a partially delivered final is withdrawn by the recorder', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats);
+    const key = 'assistant:provider:withdrawn';
+    h.events.set('active', [event(1, 'assistant', 'x'.repeat(3900 * 5), { keys: [key] })]);
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    h.events.set('active', [event(2, 'skip', '', { origin: 1, keys: [key], time: 1 })]);
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage')).toHaveLength(4);
+    expect(h.topics().binding(21)?.transcript?.issues).toEqual([
+      expect.objectContaining({ origin: 1, part: 4, reason: 'changed', keys: [key] })
+    ]);
+  });
+  it('does not silently deliver an incomplete retained answer as a complete final', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats, true);
+    h.events.set('active', [event(1, 'assistant', 'Only a preview', { incomplete: true }),
+      event(2, 'assistant', 'Next complete answer')]);
+    h.events.set('idle', [event(1, 'assistant', 'Independent answer')]);
+    await Promise.all([topics.mirrorTranscript(h.chats[0]!, h.read), topics.mirrorTranscript(h.chats[1]!, h.read)]);
+    expect(h.sent('sendMessage').map(x => x.text).sort()).toEqual(['Independent answer', 'Next complete answer']);
+    expect(h.topics().binding(21)?.transcript?.issues).toEqual([
+      expect.objectContaining({ origin: 1, part: 0, reason: 'unavailable' })
+    ]);
+  });
+  it('keeps the unfinished suffix when a canonical message revision moves past another event', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats);
+    const text = 'a'.repeat(3900 * 5);
+    h.events.set('active', [event(1, 'assistant', text, { keys: ['assistant:provider:one'] })]);
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    h.events.set('active', [event(2, 'user', 'Next question'), event(3, 'assistant', text, { origin: 1, keys: ['assistant:provider:one'] })]);
+    await h.topics().mirrorTranscript(h.chats[0]!, h.read);
+    await h.topics().mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage').map(x => x.text)).toEqual([...topicAnswerParts(text), 'CoS: Next question']);
+  });
+  it('learns stable identities from the pre-upgrade origin ledger', async () => {
+    const h = harness({ owner: JSON.stringify([7, 7, '@bot', 1]), enabled: true, since: 1000,
+      bindings: [{ sessionId: 'active', threadId: 44, title: 'active', since: 1000, cursor: 1, delivered: [1] }] });
+    h.events.set('active', [event(1, 'assistant', 'already sent', { keys: ['assistant:provider:one'] })]);
+    await h.topics().mirrorTranscript(h.chats[0]!, h.read);
+    h.events.set('active', [event(2, 'assistant', 'already sent', { keys: ['assistant:provider:one'] })]);
+    await h.topics().mirrorTranscript(h.chats[0]!, h.read);
+    expect(h.sent('sendMessage')).toHaveLength(0);
+  });
+  it('backs off after an ambiguous transport failure without consuming other chats', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats, true);
+    h.events.set('active', [event(1, 'assistant', 'A'), event(2, 'assistant', 'A2')]);
+    h.events.set('idle', [event(1, 'assistant', 'B')]);
+    h.setApi(method => { if (method === 'sendMessage') throw new Error('offline'); });
+    await topics.mirrorTranscript(h.chats[0]!, h.read);
+    await topics.mirrorTranscript(h.chats[1]!, h.read);
+    expect(h.sent('sendMessage').map(x => x.text)).toEqual(['A']);
+    h.setApi(undefined); h.setNow(4000);
+    await Promise.all([topics.mirrorTranscript(h.chats[0]!, h.read), topics.mirrorTranscript(h.chats[1]!, h.read)]);
+    expect(h.sent('sendMessage').map(x => x.text).sort()).toEqual(['A', 'A2', 'B']);
+    expect(topics.binding(21)?.transcript?.issues).toHaveLength(1);
+    expect(topics.binding(22)?.transcript?.issues ?? []).toHaveLength(0);
+  });
+  it('lets another topic deliver while the first topic is still reading its transcript', async () => {
+    const h = harness(), topics = h.topics();
+    await topics.activate(); await topics.sync(h.chats, true);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const slow = topics.mirrorTranscript(h.chats[0]!, async () => { await gate; return [event(1, 'assistant', 'Slow')]; });
+    const fast = topics.mirrorTranscript(h.chats[1]!, async () => [event(1, 'assistant', 'Fast')]);
+    try {
+      await vi.waitFor(() => expect(h.sent('sendMessage').map(x => x.text)).toEqual(['Fast']), { timeout: 500 });
+    } finally { release(); await Promise.all([slow, fast]); }
+    expect(h.sent('sendMessage').map(x => x.text)).toEqual(['Fast', 'Slow']);
+  });
   it('does not mirror before opt-in; creates new idle topics and excludes unavailable and worker chats', async () => {
     const h = harness(), topics = h.topics();
     await topics.sync(h.chats);
@@ -166,5 +302,12 @@ describe('incremental native topic transcript', () => {
     expect(projectTopicEvent({ ...user, authoredText: undefined } as SessionEvent)).toMatchObject({ kind: 'skip' });
     expect(projectTopicEvent({ ...user, inputDelivery: 'offered' } as SessionEvent)).toMatchObject({ kind: 'skip' });
     expect(projectTopicEvent({ ...user, automatic: true } as SessionEvent)).toMatchObject({ kind: 'skip' });
+  });
+  it('does not treat a historical final observed again today as a new answer', () => {
+    const final = { kind: 'assistant_message', source: 'extension', seq: 90, origin: 90, time: 100,
+      authoredAt: 100, finalObservedAt: 1000, messageId: 'native', providerMessageId: 'p',
+      final: true, message: { text: 'Old answer', chars: 10, truncated: false } } as SessionEvent;
+    expect(projectTopicEvent(final)).toMatchObject({ time: 100, kind: 'assistant', keys: expect.arrayContaining(['assistant:provider:p']) });
+    expect(projectTopicEvent({ ...final, origin: 89, settledAtSeq: 90 } as SessionEvent)).toMatchObject({ time: 1000 });
   });
 });

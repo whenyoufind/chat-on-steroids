@@ -1,20 +1,26 @@
 import type { TelegramLink, TelegramReply } from './telegram.js';
-import { createHash, randomInt } from 'node:crypto';
-import { mobileText, mobileInlineAnswer, mobileDraftText, validMobileSelection, type MobileSelection, type MobileResult } from './telegram-mobile.js';
-import type { TopicEvent } from './telegram-transcript.js';
+import { createHash } from 'node:crypto';
+import { mobileText, validMobileSelection, type MobileSelection, type MobileResult } from './telegram-mobile.js';
+import { telegramMarkdown, splitTelegramPart } from './telegram-markdown.js';
+import { matchesTopicMessage, type TopicRead } from './telegram-transcript.js';
 import type { StatusChat } from './telegram-status.js';
 
 type TopicChat = StatusChat & { sessionId: string; paused?: boolean };
 type Draft = { projectId: string | null; submitted: boolean };
 type MirrorReceipt = { end: number; id: string; hash: string; part: number; phase: 'ready' | 'inflight' };
-type Transcript = { since: number; cursor: number; delivered: number[]; receipt?: { origin: number; seq: number; hash: string; part: number; phase: 'ready' | 'inflight' } };
+type TranscriptReceipt = { origin: number; seq: number; keys?: string[]; format?: 'entities-v1'; hash: string; part: number; phase: 'ready' | 'inflight' };
+export type DeliveryIssue = { origin: number; keys?: string[]; seq: number; part: number; reason: 'uncertain' | 'changed' | 'refused' | 'unavailable'; at: number };
+type Transcript = { since: number; cursor: number; delivered: number[]; keys?: string[]; receipt?: TranscriptReceipt; issues?: DeliveryIssue[] };
+
 type Binding = { sessionId: string; thread: number | null; number: number; name: string; answerThrough: number; lastAnswerId?: string; draft?: Draft; selection?: MobileSelection | null; lastInbound?: number; lastResult?: MobileResult | 'claimed'; panelId?: number; mirror?: MirrorReceipt; missing?: true; abandoned?: true; transcript?: Transcript; automation?: 'off' | 'goal' | 'loop' };
-type TopicState = { scope: string; enabled: boolean; rows: Binding[]; since?: number };
+type TopicState = { scope: string; enabled: boolean; rows: Binding[]; since?: number; generalPanelId?: number };
 type Store = { initial: unknown; save(state: TopicState): Promise<void> };
 const scopeOf = (link: TelegramLink) => JSON.stringify([link.botName, link.userId, link.chatId, link.linkedAt]);
 const validThread = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 1;
 const natural = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const validKeys = (value: unknown): value is string[] => Array.isArray(value) && value.every(key => typeof key === 'string' && key.length > 0 && key.length <= 2048);
 const limit = 8;
+const TRANSCRIPT_PARTS_PER_PASS = 4;
 const missingTopic = (answer: TelegramReply | null) => answer?.error_code === 400 &&
   /message thread not found|topic_id_invalid|topic not found/i.test(answer.description ?? '');
 
@@ -58,6 +64,7 @@ function readState(raw: unknown): TopicState | null {
   const state = raw as Partial<TopicState> | null;
   if (!state || typeof state.scope !== 'string' || typeof state.enabled !== 'boolean' || !Array.isArray(state.rows)) return null;
   if (state.since !== undefined && !natural(state.since)) return null;
+  if (state.generalPanelId !== undefined && (!natural(state.generalPanelId) || state.generalPanelId === 0)) return null;
   const sessions = new Set<string>(), threads = new Set<number>(), numbers = new Set<number>();
   const rows: Binding[] = [];
   for (const row of state.rows) {
@@ -73,8 +80,12 @@ function readState(raw: unknown): TopicState | null {
     if (row.transcript !== undefined) {
       const t = row.transcript, r = t?.receipt;
       if (!t || !natural(t.since) || !natural(t.cursor) || !Array.isArray(t.delivered) || !t.delivered.every(natural) ||
+          (t.keys !== undefined && !validKeys(t.keys)) ||
+          (t.issues !== undefined && (!Array.isArray(t.issues) || !t.issues.every(issue => issue && natural(issue.origin) &&
+            natural(issue.seq) && natural(issue.part) && natural(issue.at) && ['uncertain', 'changed', 'refused', 'unavailable'].includes(issue.reason) &&
+            (issue.keys === undefined || validKeys(issue.keys))))) ||
           (r !== undefined && (!r || !natural(r.origin) || !natural(r.seq) || !natural(r.part) ||
-            typeof r.hash !== 'string' || !['ready', 'inflight'].includes(r.phase)))) return null;
+            (r.keys !== undefined && !validKeys(r.keys)) || (r.format !== undefined && r.format !== 'entities-v1') || typeof r.hash !== 'string' || !['ready', 'inflight'].includes(r.phase)))) return null;
     }
     if (row.selection != null && !validMobileSelection(row.selection)) return null;
     if (row.lastInbound !== undefined && (!Number.isSafeInteger(row.lastInbound) || row.lastInbound <= 0)) return null;
@@ -83,7 +94,7 @@ function readState(raw: unknown): TopicState | null {
       !Number.isSafeInteger(row.mirror.part) || row.mirror.part < 0 || !['ready', 'inflight'].includes(row.mirror.phase))) return null;
     rows.push({ ...row, answerThrough: Number.isFinite(row.answerThrough) && row.answerThrough >= 0 ? row.answerThrough : 0 });
   }
-  return { scope: state.scope, enabled: state.enabled, rows, since: state.since };
+  return { scope: state.scope, enabled: state.enabled, rows, since: state.since, generalPanelId: state.generalPanelId };
 }
 
 /** A single serialized writer. A pending creation is durable before the HTTP request:
@@ -98,8 +109,8 @@ export function createTelegramTopics(deps: {
   log(line: string): void;
   now(): number;
   sleep(ms: number): Promise<void>;
-  overflowHint?(): string;
   onCreated?(chat: TopicChat, thread: number): Promise<number | undefined>;
+  onPanelSaved?(thread: number, panelId: number): Promise<void>;
 }) {
   let state = readState(deps.store?.initial);
   const unreadable = deps.store?.initial != null && !state;
@@ -109,9 +120,7 @@ export function createTelegramTopics(deps: {
   let disableEpoch = 0;
   let retryAt = 0;
   let lastMirrorSendAt = -Infinity;
-  const drafts = new Map<number, { turnId: string; id: number; text: string; at: number }>();
-  let draftSupported = true;
-  const previewAt = new Map<number, number>();
+  let transcriptRetryAt = 0, transportFailures = 0;
   let cacheLink = deps.link();
   function serialize<T>(fn: () => Promise<T>): Promise<T> {
     const linked = deps.link();
@@ -126,8 +135,7 @@ export function createTelegramTopics(deps: {
     const actual = deps.link();
     if (cacheLink !== actual) {
       cacheLink = actual;
-      drafts.clear(); previewAt.clear(); draftSupported = true;
-      retryAt = 0; lastMirrorSendAt = -Infinity;
+      retryAt = 0; transcriptRetryAt = 0; transportFailures = 0; lastMirrorSendAt = -Infinity;
     }
     return link && link === actual && state?.scope === scopeOf(link) ? state : null;
   }
@@ -137,10 +145,10 @@ export function createTelegramTopics(deps: {
     if (deps.link() !== link) throw new Error('Telegram link changed');
     state = next;
   }
-  function title(chat: TopicChat, number: number) {
+  function title(chat: TopicChat, number: number, hasIssues = false) {
     const status = chat.approval ? '🟡' : chat.working || chat.held ? '🟢' : chat.paused ? '⏸' : '⚪';
     const name = deps.details() ? mobileText(chat.title).replace(/\s+/g, ' ').trim() : '';
-    return `${status} ${name || deps.anonymous(number)}`.slice(0, 120).replace(/[\uD800-\uDBFF]$/u, '');
+    return `${status} ${hasIssues && deps.details() ? '⚠ ' : ''}${name || deps.anonymous(number)}`.slice(0, 120).replace(/[\uD800-\uDBFF]$/u, '');
   }
   async function request(method: string, params: Record<string, unknown>, link: TelegramLink, guard?: () => boolean) {
     if (deps.link() !== link || deps.now() < retryAt) return null;
@@ -164,7 +172,6 @@ export function createTelegramTopics(deps: {
       delete next.mirror;
     }
     await save({ ...active, rows: active.rows.map(item => item === row ? next : item) }, link);
-    if (row.thread !== null) { drafts.delete(row.thread); previewAt.delete(row.thread); }
   }
   async function ensure(chat: TopicChat, link: TelegramLink, draft?: Draft, recover = false): Promise<number | undefined> {
     const active = current(link);
@@ -178,7 +185,7 @@ export function createTelegramTopics(deps: {
         return ensure(chat, link, undefined, recover);
       }
       const detailed = deps.details();
-      const name = title(chat, old.number);
+      const name = title(chat, old.number, !!old.transcript?.issues?.length);
       if (recover || old.name !== name) {
         const answer = await request('editForumTopic', { chat_id: link.chatId, message_thread_id: old.thread, name }, link, () => !suspended && (!detailed || deps.details()));
         if (answer?.ok || (answer?.error_code === 400 && /TOPIC_NOT_MODIFIED|not modified/i.test(answer.description ?? ''))) {
@@ -209,6 +216,7 @@ export function createTelegramTopics(deps: {
         if (panelId !== undefined && deps.link() === link) {
           const saved = current(link)!;
           await save({ ...saved, rows: saved.rows.map(row => row.thread === thread ? { ...row, panelId } : row) }, link);
+          await deps.onPanelSaved?.(thread, panelId).catch(() => undefined);
         }
       }
       return thread;
@@ -226,6 +234,21 @@ export function createTelegramTopics(deps: {
       const row = !suspended && current()?.enabled ? current()?.rows.find(row => row.thread === thread && !row.abandoned) : undefined;
       return row ? structuredClone(row) : undefined;
     },
+    generalPanel: () => !suspended && current()?.enabled ? current()?.generalPanelId : undefined,
+    recordGeneralPanel: (panelId: number) => serialize(async () => {
+      const link = deps.link(), active = current(link);
+      if (!link || suspended || !active?.enabled || !natural(panelId) || !panelId || active.generalPanelId === panelId) return;
+      await save({ ...active, generalPanelId: panelId }, link);
+    }),
+    ackIssue: (thread: number, origin: number, part: number) => serialize(async () => {
+      const link = deps.link(), active = current(link);
+      const row = active?.rows.find(item => item.thread === thread && !item.abandoned);
+      if (!link || suspended || !active?.enabled || !deps.details() || !row?.transcript?.issues) return false;
+      const issues = row.transcript.issues.filter(issue => issue.origin !== origin || issue.part !== part);
+      if (issues.length === row.transcript.issues.length) return false;
+      await save({ ...active, rows: active.rows.map(item => item === row ? { ...row, transcript: { ...row.transcript!, issues } } : item) }, link);
+      return true;
+    }),
     recordPanel: (thread: number, panelId: number) => serialize(async () => {
       const link = deps.link(), active = current(link);
       if (!link || suspended || !active?.enabled || !Number.isSafeInteger(panelId) || panelId <= 0) return;
@@ -283,27 +306,6 @@ export function createTelegramTopics(deps: {
       await save({ ...active, rows: active.rows.map(item => item === row ? { ...row, lastResult: result,
         ...(release && row.draft ? { draft: { ...row.draft, submitted: false } } : {}) } : item) }, link);
     }),
-    preview: (chat: TopicChat, read: (id: string) => Promise<{ turnId: string; text: string } | null>) => serialize(async () => {
-      const link = deps.link(), active = current(link), row = active?.rows.find(item => item.sessionId === chat.sessionId);
-      if (!link || suspended || !active?.enabled || !row || row.thread === null || !deps.details() || !draftSupported ||
-          chat.own === false || chat.available === false || deps.now() < retryAt) return;
-      if (!chat.working || chat.approval) { drafts.delete(row.thread); previewAt.delete(row.thread); return; }
-      const previous = drafts.get(row.thread);
-      if (deps.now() - (previewAt.get(row.thread) ?? -Infinity) < 2500) return;
-      previewAt.set(row.thread, deps.now());
-      const partial = await read(chat.sessionId);
-      if (!partial || deps.link() !== link || !deps.details()) return;
-      const text = mobileDraftText(partial.text).slice(0, 3900).replace(/[\uD800-\uDBFF]$/u, '');
-      if (previous?.turnId === partial.turnId && previous.text === text && deps.now() - previous.at < 20_000) return;
-      const id = previous?.turnId === partial.turnId ? previous.id : randomInt(1, 2147483647);
-      const response = await request('sendMessageDraft', { chat_id: link.chatId, message_thread_id: row.thread, draft_id: id, text }, link, () => !suspended && deps.details());
-      if (response?.ok) drafts.set(row.thread, { turnId: partial.turnId, id, text, at: deps.now() });
-      else if (missingTopic(response)) await markMissing(active, row, link);
-      else if (response?.error_code === 404 || response?.error_code === 400 && /method not found|method is not available/i.test(response.description ?? '')) {
-        draftSupported = false;
-        deps.log('telegram: streaming drafts are not supported by this Bot API');
-      }
-    }),
     session(thread: number): string | undefined {
       return !suspended && current()?.enabled ? current()?.rows.find(row => row.thread === thread && !row.abandoned)?.sessionId : undefined;
     },
@@ -347,7 +349,7 @@ export function createTelegramTopics(deps: {
       if (!answer || deps.link() !== link || !deps.details()) return;
       const id = answer.id;
       if (id === row.lastAnswerId) { await change({ answerThrough: end }, true); return; }
-      const content = mobileInlineAnswer(answer.text, deps.overflowHint?.() ?? '');
+      const content = mobileText(answer.text);
       const hash = createHash('sha256').update(content).digest('hex');
       const parts = topicAnswerParts(content);
       const existing = row.mirror;
@@ -382,77 +384,169 @@ export function createTelegramTopics(deps: {
       }
       await change({ answerThrough: end, lastAnswerId: id }, true);
     }),
-    /** Incremental transcript. An ambiguous send is never retried automatically. */
-    mirrorTranscript: (chat: TopicChat, read: (id: string, from: number) => Promise<TopicEvent[]>) => serialize(async () => {
-      const link = deps.link(), active = current(link);
-      let row = active?.rows.find(item => item.sessionId === chat.sessionId);
-      if (!link || suspended || !active?.enabled || !row || row.thread === null || chat.own === false ||
-          chat.available === false || deps.now() < retryAt) return;
-      const thread = row.thread;
-      // A prior mobile implementation mirrored only finals, through this timestamp.
-      let t = row.transcript ?? { since: Math.max(row.answerThrough + 1, active.since ?? 0), cursor: 0, delivered: [] };
-      const change = async (next: Transcript) => {
-        const previous = current(link)!;
-        const updated = { ...row!, transcript: next };
-        await save({ ...previous, rows: previous.rows.map(item => item.sessionId === updated.sessionId ? updated : item) }, link);
-        row = updated; t = next;
-      };
-      if (!row.transcript) {
-        if (row.mirror) t = { ...t, since: Math.max(t.since, row.mirror.end + 1) };
-        await change(t);
-      }
-      if (t.receipt?.phase === 'inflight') {
-        await change({ ...t, cursor: Math.max(t.cursor, t.receipt.seq), delivered: [...new Set([...t.delivered, t.receipt.origin])], receipt: undefined });
-        deps.log('telegram: transcript delivery uncertain; use /history');
-      }
-      const events = (await read(chat.sessionId, t.cursor + 1)).sort((a, b) => a.seq - b.seq);
-      const delivered = new Set(t.delivered);
-      let sent = 0;
-      for (const event of events) {
-        if (suspended || deps.link() !== link || !current(link)?.enabled || deps.now() < retryAt || sent >= 8) break;
-        if (event.seq <= t.cursor) continue;
-        if (event.kind === 'skip' || !event.text || event.time < t.since || delivered.has(event.origin) || !deps.details()) {
-          t = { ...t, cursor: event.seq }; continue;
+    /** Reads happen independently; the durable writer commits bounded batches. */
+    mirrorTranscript: async (chat: TopicChat, read: TopicRead): Promise<boolean> => {
+      const link = deps.link(), snapshot = current(link);
+      const original = snapshot?.rows.find(item => item.sessionId === chat.sessionId);
+      const epoch = disableEpoch;
+      if (!link || suspended || !snapshot?.enabled || !original || original.thread === null ||
+          chat.own === false || chat.available === false || deps.now() < Math.max(retryAt, transcriptRetryAt)) return false;
+      const thread = original.thread;
+      const initial = original.transcript ?? { since: Math.max(original.answerThrough + 1, snapshot.since ?? 0, (original.mirror?.end ?? 0) + 1), cursor: 0, delivered: [] };
+      // Upgrade the old origin-only ledger from retained message identities. No history is sent.
+      const learned = new Set<string>();
+      if (!initial.keys && initial.delivered.length) {
+        const origins = new Set(initial.delivered);
+        let from = 1;
+        while (from <= initial.cursor && deps.link() === link && epoch === disableEpoch) {
+          const page = await read(chat.sessionId, from, Infinity);
+          if (!page.length) break;
+          for (const event of page) if (origins.has(event.origin)) for (const key of event.keys ?? []) learned.add(key);
+          const next = Math.max(...page.map(event => event.seq)) + 1;
+          if (next <= from || page.length < 128) break;
+          from = next;
         }
-        const content = mobileInlineAnswer(event.kind === 'user' ? 'CoS: ' + event.text : event.text, deps.overflowHint?.() ?? '');
-        const hash = createHash('sha256').update(content).digest('hex');
-        const parts = topicAnswerParts(content);
-        const previous = t.receipt;
-        const start = previous?.origin === event.origin && previous.hash === hash ? previous.part : 0;
-        if (previous && (previous.origin !== event.origin || previous.hash !== hash)) {
-          delivered.add(previous.origin);
-          await change({ ...t, delivered: [...delivered], receipt: undefined });
-          if (delivered.has(event.origin)) { t = { ...t, cursor: event.seq }; continue; }
+      }
+      const events = (await read(chat.sessionId, initial.cursor + 1, initial.since)).sort((a, b) => a.seq - b.seq);
+      // A revision can move the receipt outside the next sequence page. Find its exact
+      // retained message without consuming or skipping unrelated sequence positions.
+      const pendingOutside = initial.receipt && !events.some(event => matchesTopicMessage(initial.receipt!, event))
+        ? (await read(chat.sessionId, initial.cursor + 1, initial.since, initial.receipt)).find(event => matchesTopicMessage(initial.receipt!, event))
+        : undefined;
+      if (deps.link() !== link || epoch !== disableEpoch) return false;
+      return serialize(async () => {
+        const active = current(link);
+        let row = active?.rows.find(item => item.sessionId === chat.sessionId);
+        if (!active?.enabled || suspended || epoch !== disableEpoch || row?.thread !== thread || deps.now() < Math.max(retryAt, transcriptRetryAt)) return false;
+        let t = row.transcript ?? initial;
+        if (t.cursor !== initial.cursor || t.since !== initial.since || t.receipt !== initial.receipt) return true;
+        const change = async (next: Transcript) => {
+          const previous = current(link)!;
+          const updated = { ...row!, transcript: next };
+          await save({ ...previous, rows: previous.rows.map(item => item.sessionId === updated.sessionId ? updated : item) }, link);
+          row = updated; t = next;
+        };
+        const delivered = new Set(t.delivered), keys = new Set(t.keys ?? learned);
+        const remember = (origin: number, aliases?: string[]) => {
+          delivered.add(origin);
+          for (const key of aliases ?? []) keys.add(key);
+        };
+        const ledger = () => ({ delivered: [...delivered], keys: [...keys] });
+        const issue = (receipt: Pick<TranscriptReceipt, 'origin' | 'seq' | 'keys' | 'part'>, reason: DeliveryIssue['reason']) => {
+          const prior = t.issues ?? [];
+          if (prior.some(item => item.origin === receipt.origin && item.part === receipt.part)) return prior;
+          return [...prior, { origin: receipt.origin, seq: receipt.seq, keys: receipt.keys, part: receipt.part, reason, at: deps.now() }];
+        };
+        if (!t.keys) await change({ ...t, ...ledger() });
+        if (t.receipt?.phase === 'inflight') {
+          // Exactly this part may have reached Telegram before the crash. Never replay it;
+          // the next, not yet attempted part can still be delivered.
+          await change({ ...t, issues: issue(t.receipt, 'uncertain'), receipt: { ...t.receipt, phase: 'ready', part: t.receipt.part + 1 } });
+          deps.log('telegram: transcript delivery uncertain; use /history');
         }
-        let incomplete = false;
-        for (let i = start; i < parts.length; i++) {
-          if (suspended || !deps.details() || deps.link() !== link) { incomplete = true; break; }
-          const receipt = { origin: event.origin, seq: event.seq, hash, part: i, phase: 'inflight' as const };
-          await change({ ...t, receipt });
-          const result = await request('sendMessage', { chat_id: link.chatId, message_thread_id: thread, text: parts[i]!, disable_notification: true },
-            link, () => !suspended && deps.details() && !!current(link)?.enabled);
-          if (deps.link() !== link) return;
-          if (result?.ok) {
-            sent++;
-            await change({ ...t, receipt: { ...receipt, part: i + 1, phase: 'ready' } });
-          } else if (result?.error_code === 429) {
-            await change({ ...t, receipt: { ...receipt, phase: 'ready' } });
-            incomplete = true; break;
-          } else {
-            if (missingTopic(result)) {
-              await markMissing(current(link)!, row!, link);
-              return;
-            }
-            deps.log('telegram: transcript delivery uncertain; use /history');
-            break;
+        const matches = matchesTopicMessage;
+        const pending = t.receipt && (events.find(event => matches(t.receipt!, event)) ?? pendingOutside);
+        if (t.receipt && !pending) {
+          remember(t.receipt.origin, t.receipt.keys);
+          await change({ ...t, ...ledger(), issues: issue(t.receipt, 'changed'), receipt: undefined });
+          deps.log('telegram: transcript changed during delivery; use /history');
+        }
+        // A canonical revision can move the partially delivered answer after later events.
+        // Finish that receipt first, but do not advance the sequence cursor over those events.
+        const ordered = pending && events[0] !== pending ? [pending, ...events] : events;
+        let sent = 0;
+        for (let index = 0; index < ordered.length; index++) {
+          const event = ordered[index]!;
+          const advance = ordered === events || index !== 0;
+          const cursor = advance ? event.seq : t.cursor;
+          if (suspended || deps.link() !== link || epoch !== disableEpoch || deps.now() < retryAt) return false;
+          if (advance && event.seq <= t.cursor) continue;
+          if (event.kind === 'skip' || (!event.text && !event.incomplete) || event.time < t.since || delivered.has(event.origin) || event.keys?.some(key => keys.has(key)) || !deps.details()) {
+            if (event.kind !== 'skip' && event.text) remember(event.origin, event.keys);
+            if (t.receipt && matches(t.receipt, event)) {
+              remember(t.receipt.origin, t.receipt.keys);
+              // The receipt was already eligible: a withdrawal may now carry an older authored time.
+              const withdrawn = (event.kind === 'skip' || !event.text) && deps.details();
+              await change({ ...t, ...ledger(), cursor, ...(withdrawn ? { issues: issue(t.receipt, 'changed') } : {}), receipt: undefined });
+            } else t = { ...t, ...ledger(), cursor };
+            continue;
           }
+          if (event.incomplete) {
+            const receipt = t.receipt && matches(t.receipt, event) ? t.receipt : { origin: event.origin, seq: event.seq, keys: event.keys, part: 0 };
+            remember(receipt.origin, receipt.keys);
+            remember(event.origin, event.keys);
+            await change({ ...t, ...ledger(), cursor, issues: issue(receipt, 'unavailable'), receipt: undefined });
+            continue;
+          }
+          const content = mobileText(event.kind === 'user' ? 'CoS: ' + event.text : event.text!);
+          const hash = createHash('sha256').update(content).digest('hex');
+          const previous = t.receipt;
+          const same = previous && matches(previous, event);
+          // Old receipts used literal Markdown. Never change chunk boundaries midway through an upgrade.
+          const format = same && previous.hash === hash ? previous.format : 'entities-v1';
+          const formatted = format && event.kind === 'assistant' ? telegramMarkdown(content.trim()) : { text: content.trim() };
+          const safe = mobileText(formatted.text);
+          const parts = splitTelegramPart(safe === formatted.text ? formatted : { text: safe });
+          const start = same && previous.hash === hash ? previous.part : 0;
+          if (previous && (!same || previous.hash !== hash || start > parts.length)) {
+            remember(previous.origin, previous.keys);
+            await change({ ...t, ...ledger(), issues: issue(previous, 'changed'), receipt: undefined });
+            if (same) {
+              remember(event.origin, event.keys);
+              t = { ...t, ...ledger(), cursor }; continue;
+            }
+          }
+          for (let i = start; i < parts.length; i++) {
+            if (sent >= TRANSCRIPT_PARTS_PER_PASS) {
+              if (t !== row!.transcript) await change(t);
+              return true;
+            }
+            if (suspended || !deps.details() || deps.link() !== link || epoch !== disableEpoch) return false;
+            const receipt: TranscriptReceipt = { origin: event.origin, seq: event.seq, keys: event.keys, format, hash, part: i, phase: 'inflight' };
+            await change({ ...t, receipt });
+            const params = { chat_id: link.chatId, message_thread_id: thread, ...parts[i]!, disable_notification: true, link_preview_options: { is_disabled: true } };
+            const guard = () => !suspended && epoch === disableEpoch && deps.details() && !!current(link)?.enabled;
+            let result = await request('sendMessage', params, link, guard);
+            // A definite invalid-entity refusal is safe to retry as plain text. No raw HTML.
+            if (result?.error_code === 400 && parts[i]!.entities && /entit|parse/i.test(result.description ?? '') && guard()) {
+              const { entities: _entities, ...plain } = params;
+              result = await request('sendMessage', plain, link, guard);
+            }
+            if (deps.link() !== link) return false;
+            sent++;
+            if (result?.ok) {
+              transcriptRetryAt = 0; transportFailures = 0;
+              await change({ ...t, receipt: { ...receipt, part: i + 1, phase: 'ready' } });
+            } else if (result?.error_code === 429) {
+              await change({ ...t, receipt: { ...receipt, phase: 'ready' } });
+              return false;
+            } else if (missingTopic(result)) {
+              await change({ ...t, receipt: { ...receipt, phase: 'ready' } });
+              await markMissing(current(link)!, row!, link);
+              return false;
+            } else if (result?.description === 'local authorization changed' || result?.error_code === 401 || result?.error_code === 403) {
+              // A local fence or an explicit authorization refusal never delivered this part.
+              await change({ ...t, receipt: { ...receipt, phase: 'ready' } });
+              return false;
+            } else {
+              // Persist the exact unresolved fragment before advancing. After a network
+              // failure, leave the rest untouched until the next synchronization.
+              const uncertain = !result || (result.error_code ?? 500) >= 500;
+              await change({ ...t, issues: issue(receipt, uncertain ? 'uncertain' : 'refused'), receipt: { ...receipt, part: i + 1, phase: 'ready' } });
+              deps.log('telegram: transcript delivery uncertain; use /recovery');
+              if (uncertain) {
+                transcriptRetryAt = deps.now() + Math.min(20_000, 1000 * 2 ** Math.min(++transportFailures, 5));
+                return false;
+              }
+            }
+          }
+          remember(event.origin, event.keys);
+          await change({ ...t, ...ledger(), cursor, receipt: undefined });
         }
-        if (incomplete) break;
-        delivered.add(event.origin);
-        await change({ ...t, cursor: event.seq, delivered: [...delivered], receipt: undefined });
-      }
-      if (t !== row!.transcript && deps.link() === link) await change(t);
-    }),
+        if (t !== row!.transcript && deps.link() === link) await change(t);
+        return events.length >= 128 && t.cursor > initial.cursor;
+      });
+    },
     activate: () => {
       const epoch = disableEpoch;
       return serialize(async () => {
@@ -468,9 +562,13 @@ export function createTelegramTopics(deps: {
         if (epoch !== disableEpoch) return false;
         const previous = current(link);
         const since = previous?.enabled && !suspended ? previous.since ?? deps.now() : deps.now();
-        await save({ scope: scopeOf(link), enabled: true, since, rows: (previous?.rows ?? []).map(row =>
+        await save({ scope: scopeOf(link), enabled: true, since, generalPanelId: previous?.generalPanelId, rows: (previous?.rows ?? []).map(row =>
           previous?.enabled && !suspended ? row : { ...row, mirror: undefined, answerThrough: Math.max(row.answerThrough, since),
-            transcript: { since, cursor: row.transcript?.cursor ?? 0, delivered: row.transcript?.delivered ?? [] } }) }, link);
+            transcript: { since, cursor: row.transcript?.cursor ?? 0, delivered: row.transcript?.delivered ?? [], keys: row.transcript?.keys, issues: row.transcript?.receipt && (row.transcript.receipt.part > 0 || row.transcript.receipt.phase === 'inflight')
+              ? [...(row.transcript.issues ?? []), { origin: row.transcript.receipt.origin, seq: row.transcript.receipt.seq,
+                keys: row.transcript.receipt.keys, part: row.transcript.receipt.part,
+                reason: row.transcript.receipt.phase === 'inflight' ? 'uncertain' as const : 'changed' as const, at: deps.now() }]
+              : row.transcript?.issues } }) }, link);
         if (epoch !== disableEpoch) return false;
         suspended = false;
         return true;
@@ -488,38 +586,50 @@ export function createTelegramTopics(deps: {
       const link = deps.link();
       return link ? ensure(chat, link, undefined, recover) : undefined;
     }),
-    sync: (chats: TopicChat[], all = false) => serialize(async () => {
-      const link = deps.link();
-      if (!link || suspended || !current(link)?.enabled) return;
+    sync: async (chats: TopicChat[], all = false) => {
+      const link = deps.link(), epoch = disableEpoch;
+      const eligible = () => !!link && !suspended && epoch === disableEpoch && !!current(link)?.enabled && deps.now() >= retryAt;
+      if (!link || !eligible()) return;
       let changes = 0;
       if (!deps.details()) {
-        for (const row of current(link)!.rows) {
-          if (changes >= limit || deps.now() < retryAt || deps.link() !== link || deps.details()) break;
-          if (row.thread === null || chats.some(chat => chat.sessionId === row.sessionId)) continue;
-          const anonymous = title({ sessionId: row.sessionId, title: '', working: false, approval: false, automation: null }, row.number);
-          if (row.name === anonymous) continue;
-          const result = await request('editForumTopic', { chat_id: link.chatId, message_thread_id: row.thread, name: anonymous }, link);
-          if (result?.ok || result?.error_code === 400 && /not modified/i.test(result.description ?? '')) {
-            const previous = current(link)!;
-            await save({ ...previous, rows: previous.rows.map(item => item.thread === row.thread ? { ...item, name: anonymous } : item) }, link);
-          } else if (missingTopic(result)) {
-            const previous = current(link)!;
-            const missing = previous.rows.find(item => item.thread === row.thread);
-            if (missing) await markMissing(previous, missing, link);
-          }
-          changes++;
+        for (const candidate of current(link)!.rows) {
+          if (changes >= limit || !eligible() || deps.details()) break;
+          if (candidate.thread === null || chats.some(chat => chat.sessionId === candidate.sessionId)) continue;
+          const changed = await serialize(async () => {
+            if (!eligible() || deps.details()) return false;
+            const active = current(link)!;
+            const row = active.rows.find(item => item.sessionId === candidate.sessionId);
+            if (!row || row.thread === null) return false;
+            const anonymous = title({ sessionId: row.sessionId, title: '', working: false, approval: false, automation: null }, row.number);
+            if (row.name === anonymous) return false;
+            const result = await request('editForumTopic', { chat_id: link.chatId, message_thread_id: row.thread, name: anonymous }, link);
+            if (result?.ok || result?.error_code === 400 && /not modified/i.test(result.description ?? '')) {
+              await save({ ...active, rows: active.rows.map(item => item === row ? { ...item, name: anonymous } : item) }, link);
+            } else if (missingTopic(result)) await markMissing(active, row, link);
+            return true;
+          });
+          if (changed) changes++;
         }
       }
-      // Existing titles (especially anonymization when details is switched off) precede new topics.
+      // Release the writer between topics. A pending rename must not hold up the whole transcript.
       const existing = new Set(current(link)?.rows.map(row => row.sessionId));
       const ordered = [...chats].sort((a, b) => Number(existing.has(b.sessionId)) - Number(existing.has(a.sessionId)));
       for (const chat of ordered) {
-        if (suspended || deps.link() !== link || deps.now() < retryAt || changes >= limit) break;
-        const old = current(link)?.rows.find(row => row.sessionId === chat.sessionId);
-        if (old ? old.thread === null || (!old.draft && old.name === title(chat, old.number)) : !all && !chat.working && !chat.held && !chat.approval && !chat.automation && !chat.paused && (chat.startedAt ?? 0) < (current(link)?.since ?? Infinity)) continue;
-        changes++;
-        await ensure(chat, link);
+        if (!eligible() || changes >= limit) break;
+        // The cheap check avoids queuing no-op title refreshes ahead of actual messages.
+        const needsSync = () => {
+          const active = current(link), old = active?.rows.find(row => row.sessionId === chat.sessionId);
+          return old ? old.thread !== null && (!!old.draft || old.name !== title(chat, old.number, !!old.transcript?.issues?.length)) :
+            all || chat.working || chat.held || chat.approval || chat.automation || chat.paused || (chat.startedAt ?? 0) >= (active?.since ?? Infinity);
+        };
+        if (!needsSync()) continue;
+        const changed = await serialize(async () => {
+          if (!eligible() || !needsSync()) return false;
+          await ensure(chat, link);
+          return true;
+        });
+        if (changed) changes++;
       }
-    })
+    }
   };
 }
