@@ -52,11 +52,15 @@ async function stop() {
   try { const [code] = await done; assert.equal(code, 0, 'graceful exit'); }
   finally { clearTimeout(timer); }
 }
-const manifest = JSON.parse(await readFile(path.join(root, 'extension/manifest.json'), 'utf8'));
+const companion = execFileSync(process.execPath, [daemon, 'companion-build'], { encoding: 'utf8', cwd: root }).trim();
+const staged = path.join(root, 'release/firefox-node', companion);
+assert.equal((await readFile(path.join(staged, 'build-stamp.txt'), 'utf8')).trim(), companion);
+const manifest = JSON.parse(await readFile(path.join(staged, 'manifest.json'), 'utf8'));
+assert.equal(manifest.browser_specific_settings.gecko.id, 'companion-node@fxmfxmfx.github.com');
 const protocol = /BRIDGE_PROTOCOL = (\d+)/.exec(await readFile(path.join(root, 'src/main/version.ts'), 'utf8'))[1];
 async function bridgeCall(base, route, body, token, origin = 'moz-extension://11111111-2222-4333-8444-555555555555') {
   const headers = { origin, 'content-type': 'application/json', 'x-extension-version': manifest.version, 'x-extension-protocol': protocol,
-    'x-extension-host': 'browser', 'x-extension-engine': 'gecko' };
+    'x-extension-host': 'browser', 'x-extension-engine': 'gecko', 'x-extension-build': companion };
   if (token) headers.authorization = `Bearer ${token}`;
   const res = await fetch(base + route, { method: body === undefined ? 'GET' : 'POST', headers,
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000) });
@@ -116,7 +120,10 @@ try {
   assert.equal(restored.status, 200);
   assert.equal(restored.body.nodeSettings.maxWorkers, 5);
   await stop();
-  console.log('PASS: standalone Node startup, real Secret Service, bridge pairing, private folder permissions, MCP catalog/read, persistent restart and graceful shutdown.');
+  const log = await readFile(path.join(profile, 'app.log'), 'utf8');
+  assert.ok(log.includes('connected (build ' + companion + ')'), 'matching companion observed by daemon');
+  assert.ok(!log.includes('but this app ships'), 'no build mismatch on the prepared companion');
+  console.log('PASS: standalone Node startup, real Secret Service, bridge pairing, matching companion ' + companion + ', private folder permissions, MCP catalog/read/exec, persistent restart and graceful shutdown.');
 } finally {
   if (running) {
     try { await stop(); } catch { /* test has already failed */ }

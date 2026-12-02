@@ -1,16 +1,12 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stageFirefoxExtension } from './stage-firefox-extension.mjs';
+import { prepareNodeFirefox } from './prepare-fork-firefox.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const target = await stageFirefoxExtension(path.join(root, 'release', 'firefox-node'));
-const manifestPath = path.join(target, 'manifest.json');
-const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-// A distinct Gecko identity cannot be replaced by upstream's signed auto-updates.
-manifest.browser_specific_settings.gecko.id = 'companion-node@fxmfxmfx.github.com';
-delete manifest.browser_specific_settings.gecko.update_url;
-await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
-// stageFirefoxExtension recomputes the canonical source stamp; keep it so the
-// Node bridge can verify the exact shared runtime. Gecko manifest deltas are expected.
-console.log('Node companion staged: release/firefox-node (unsigned; load temporarily or sign for persistent install)');
+const daemon = path.join(root, 'out/headless/main.cjs');
+const stamp = execFileSync(process.execPath, [daemon, 'companion-build'], { encoding: 'utf8', cwd: root }).trim();
+if (!/^[0-9a-f]{12}$/.test(stamp)) throw new Error('Invalid compiled companion stamp');
+const result = await prepareNodeFirefox(path.join(root, 'out/headless/companion', stamp));
+if (result.stamp !== stamp) throw new Error('Node companion does not match bundle');
+console.log('Node companion staged: ' + path.join(result.target, 'manifest.json'));

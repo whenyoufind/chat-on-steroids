@@ -43,7 +43,7 @@ const listeners = new Set<() => void>();
 
 const fill = (text: string, values: readonly (string | number)[] = []) => values.reduce<string>((out, value, index) => out.replace(`{${index}}`, String(value)), text);
 
-function validLink(raw: unknown): TelegramLink | null {
+export function validLink(raw: unknown): TelegramLink | null {
   const row = raw as Partial<TelegramLink> | null;
   return row && Number.isSafeInteger(row.userId) && Number.isSafeInteger(row.chatId) && typeof row.userName === 'string' &&
     typeof row.botName === 'string' && Number.isFinite(row.linkedAt)

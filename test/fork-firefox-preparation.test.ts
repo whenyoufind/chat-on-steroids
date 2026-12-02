@@ -45,3 +45,20 @@ it('refuses to repair an existing corrupted add-on in place', async () => {
   await expect(prepareForkFirefox(source, builds)).rejects.toThrow(/differs/);
   expect(await fs.readFile(file, 'utf8')).toBe('do not overwrite');
 });
+
+it('stages Node Gecko from a pinned canonical snapshot, retaining its distinct identity', async () => {
+  const { source, builds, stamp } = await fixture();
+  // @ts-expect-error Plain ESM packaging scripts.
+  const { prepareCanonicalCompanion, prepareNodeFirefox } = await import('../scripts/prepare-fork-firefox.mjs');
+  const canonical = await prepareCanonicalCompanion(source, path.join(builds, 'canonical'));
+  await fs.appendFile(path.join(source, 'background.js'), '\n// newer checkout\n');
+  expect(await stamp()).not.toBe(canonical.stamp);
+  const gecko = await prepareNodeFirefox(canonical.target, path.join(builds, 'gecko'));
+  expect(gecko.stamp).toBe(canonical.stamp);
+  const manifest = JSON.parse(await fs.readFile(path.join(gecko.target, 'manifest.json'), 'utf8'));
+  expect(manifest.browser_specific_settings.gecko.id).toBe('companion-node@fxmfxmfx.github.com');
+  expect(manifest.browser_specific_settings.gecko.update_url).toBeUndefined();
+  expect(await fs.readFile(path.join(gecko.target, 'background.js'))).toEqual(await fs.readFile(path.join(canonical.target, 'background.js')));
+  await fs.appendFile(path.join(canonical.target, 'background.js'), '\n// corrupt\n');
+  await expect(prepareNodeFirefox(canonical.target, path.join(builds, 'gecko'))).rejects.toThrow(/stamp/);
+});

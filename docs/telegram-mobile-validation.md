@@ -2,6 +2,10 @@
 
 This fork uses the existing desktop session store, durable outbox and browser bridge. Telegram is a second interface, not a second chat engine. Native private topics are opt-in. The desktop app and its browser connection must remain available.
 
+## Headless
+
+For the Node daemon use the [Headless setup and offline migration](headless.md#offline-migration-from-the-desktop-fork-r3), not the Electron/Guix launcher below. The same Telegram backend and phone acceptance scenarios apply. Keep only one live bot poller.
+
 ## Install the local Guix candidate without replacing the installed package
 
 Use the fork checkout containing the Telegram recovery changes. Run:

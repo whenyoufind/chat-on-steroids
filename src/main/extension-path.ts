@@ -267,6 +267,7 @@ function materializePackagedExtension(bundled: string, stable: string): string |
  * extension folder — so the checkout path is what answers there.
  */
 export function extensionDir(): string | null {
+  if (pinnedCompanion) return pinnedCompanion;
   if (app.isPackaged) {
     const bundled = path.join(process.resourcesPath, 'extension');
     const stable = path.join(app.getPath('userData'), 'extension');
@@ -300,6 +301,7 @@ export function extensionDir(): string | null {
  * Electron and must not stop the other candidates from answering.
  */
 function shippedExtensionDir(): string | null {
+  if (pinnedCompanion) return pinnedCompanion;
   const candidates = app.isPackaged
     ? [() => path.join(process.resourcesPath, 'extension')]
     : [() => path.join(app.getAppPath(), 'extension'), () => path.join(process.cwd(), 'extension')];
@@ -323,7 +325,18 @@ function shippedExtensionDir(): string | null {
  * Never use a mutable user-installed extension as the expected stamp. Read once
  * and remember it for this app lifetime, keeping the bridge's hot path cheap.
  */
+let pinnedCompanion: string | undefined;
 let shippedStamp: string | null | undefined;
+/** Node builds embed their expected stamp; never fall back to a mutable checkout. */
+export function pinShippedCompanion(directory: string, stamp: string): void {
+  if (!/^[0-9a-f]{12}$/.test(stamp) || !validExtension(directory) ||
+      readFileSync(path.join(directory, 'build-stamp.txt'), 'utf8').trim() !== stamp)
+    throw new Error('Node companion missing or mismatched; rebuild Headless.');
+  pinnedCompanion = directory;
+  shippedStamp = stamp;
+  // Verify the exact canonical payload, not just its advertised stamp.
+  shippedExtensionArchive();
+}
 export function shippedExtensionBuild(): string | null {
   if (shippedStamp !== undefined) return shippedStamp;
   shippedStamp = null;

@@ -43,7 +43,7 @@ The default Node profile is `${XDG_CONFIG_HOME:-$HOME/.config}/chat-on-steroids-
 
 1. Stop the old Electron CoS instance completely before using the normal browser bridge ports or connecting the same tunnel. Do **not** operate two independent app processes against the same connector or browser profile. During development, keep a separate test profile and set `CLF_BRIDGE_PORTS=0` for an ephemeral test port.
 2. Run `node out/headless/main.cjs serve --show-url` in your own private terminal. The process prints its PID, loopback bridge port, key-file location and Core connection state. When connected, the optional private MCP URL is shown; add the Core custom MCP app in ChatGPT using that URL. Do not copy the URL to a public issue or log. In manual mode use your authorized tunnel's public endpoint rather than the printed loopback address.
-3. Open Firefox/LibreWolf's `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `release/firefox-node/manifest.json`. Disable/remove an older CoS companion first, so only one recorder controls the browser. The Node fork's Gecko ID is distinct and has no upstream update URL. Temporary add-ons are removed when the browser restarts; a persistently distributed add-on must be appropriately signed. Do not disable browser security globally.
+3. Open Firefox/LibreWolf's `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `release/firefox-node/<stamp>/manifest.json`. Disable/remove an older CoS companion first, so only one recorder controls the browser. The Node fork's Gecko ID is distinct and has no upstream update URL. Temporary add-ons are removed when the browser restarts; a persistently distributed add-on must be appropriately signed. Do not disable browser security globally.
 4. Sign in to your own ChatGPT account. In an existing recorded conversation, open the companion gear, then Workspace or Permissions. Select the local `browser-workspace.key` from the daemon profile when prompted. This key is generated locally and must never be pasted into a chat. The first message in a new chat, native attachments and explicit app mentions still use normal ChatGPT Send.
 5. In Permissions, use the Node daemon settings section to select your worker count, wake-prime and wait/recovery/worktree/archive preferences. Folder grants and revocations are made in that same private extension window. The status shows whether Core is connected. Worker window separation uses Firefox/LibreWolf, just as in the original browser-first fork.
 
@@ -138,6 +138,7 @@ The initial implementation targets Linux and is not a validated Windows or macOS
 ```sh
 npm run typecheck
 npm run headless:build
+npm run headless:extension
 npm run headless:smoke
 npx vitest run test/headless.test.ts
 ```
@@ -149,7 +150,36 @@ The opt-in smoke creates and deletes a unique temporary profile and Secret Servi
 1. Клонируй ветку `headless`, установи зависимости с `ELECTRON_SKIP_BINARY_DOWNLOAD=1`, собери Node-сервер и отдельное расширение командами выше. Установи `secret-tool` и проверь, что хранилище ключей Linux разблокировано.
 2. Создай отдельный профиль командой `node out/headless/main.cjs init --tunnel-id СВОЙ_ID --folder СВОЯ_ПАПКА --keep-urls`. Введи собственный ограниченный API-ключ через stdin, как показано выше. Старый профиль Electron не перезаписывается.
 3. Останови старое приложение через трей и запусти `node out/headless/main.cjs serve --show-url`. Подключи собственный Core MCP к ChatGPT. В обычной работе убери `--show-url`, чтобы не выводить секретный URL.
-4. Установи `release/firefox-node/manifest.json` через `about:debugging` в Firefox/LibreWolf. Отключи старое расширение. При запросе в Workspace/Permissions выбери новый локальный файл `browser-workspace.key`. В Permissions выставь нужное число воркеров (в исходной конфигурации было 5), wake-prime и другие настройки.
+4. Установи `release/firefox-node/<stamp>/manifest.json` через `about:debugging` в Firefox/LibreWolf. Отключи старое расширение. При запросе в Workspace/Permissions выбери новый локальный файл `browser-workspace.key`. В Permissions выставь нужное число воркеров (в исходной конфигурации было 5), wake-prime и другие настройки.
 5. Теперь работает только обычный браузер и самостоятельный Node-процесс. AppImage и Electron не требуются. Для запуска можно использовать пользовательский OpenRC- или systemd-сервис выше. Для Telegram см. раздел Telegram mobile workspace: токен вводится в своём терминале, а не в чат.
 
 Токены, cookies, переписка, старый `secrets.bin` и приватные данные не входят в форк. Каждый пользователь сам авторизуется и выдаёт разрешения. Headless не увеличивает доступные лимиты аккаунта и не отменяет правила провайдера.
+
+## Offline migration from the desktop fork (R3)
+
+Do not run these commands against an active desktop profile. Finish/cancel pending work and scheduled tasks that must not resume, stop the desktop normally, and make a private backup. Do not copy the whole profile or reuse its credential file. The importer refuses a competing desktop/normal bridge, existing destination, malformed settings, foreign linked Telegram topic ledger and symlinks in imported data. Run from the built Headless checkout in your own terminal:
+
+```bash
+OLD=/absolute/path/to/stopped/desktop/userData
+NEW="${XDG_CONFIG_HOME:-$HOME/.config}/chat-on-steroids-node"
+node out/headless/main.cjs --profile "$NEW" import-desktop "$OLD"
+node out/headless/main.cjs --profile "$NEW" activate-import
+```
+
+The destination must not exist; its parent must exist. Import copies the session journal, canonical message shards, overflow/assets, input attachments and an explicit allowlist of state ledgers, including project/model settings, outbox, broker, continuation, Telegram link/topic/paused state and delivery receipts. It validates configuration and changes only the embedded browser selection (if present) to Firefox and disables native Linux Desktop input. The private migration receipt records SHA-256 and lengths of every copied file, and config hashes; activation checks the files again. The import does not modify the source. It is not a general profile clone: plugin installation state, keychain entries, bridge/connector credentials, control API bearer keys, browser cookies, native/UI caches and other non-allowlisted state are not copied. Reinstall/reapprove excluded integrations explicitly. Review preserved schedules, automation, queued commands, grants and tunnel settings before serving.
+
+After activation, re-enter the required API/provider credentials privately with the existing `key` command, specifying the new profile. For an existing linked Telegram bot, use the **original** token privately (do not use ordinary `telegram-link`; it creates a new link identity and invalidates the old topic scope):
+
+```bash
+read -rs -p 'Original Telegram bot token: ' COS_BOT
+printf '\n'
+printf '%s' "$COS_BOT" | node out/headless/main.cjs --profile "$NEW" telegram-import-token
+unset COS_BOT
+node out/headless/main.cjs --profile "$NEW" check
+```
+
+This checks only Telegram `getMe`, the token bot ID and the retained username. Older saved links contain a username, not an immutable bot ID; use the actual original bot token, and stop if its username changed. It does not poll, consume updates, recreate topics or change the original link/linkedAt/cursors. An imported link without a saved token blocks normal daemon startup. Other credentials (for example ntfy, plugins and provider keys) need their own supported private setup; don't enable destinations whose required credentials haven't been restored.
+
+Build/stage the companion with `npm run headless:build` and `npm run headless:extension` before cutover. The latter prints the immutable manifest path chosen by the **built daemon**, not by the current source checkout. `node out/headless/main.cjs companion-build` verifies the canonical payload and shows the expected stamp. Disable the desktop companion before loading the Node companion; never keep both recorders running. Then start the daemon with the new profile in your terminal, register the newly printed private connector URL if needed, and confirm the exact matching companion connected. See [Telegram mobile validation](telegram-mobile-validation.md) for the actual phone acceptance. A startup smoke test or mock Bot API is not evidence that the real bot works.
+
+Keep the offline backup and old desktop profile. Until the new service has admitted work, stopping it and switching back is straightforward. After real Telegram delivery or new local work, the profiles have diverged: an old receipt ledger can cause repeat sends or lose newer work. Do not simply start the stale desktop profile with the same bot. Reconcile histories and delivery receipts or leave Telegram disabled before a rollback. No reverse merge is implemented.

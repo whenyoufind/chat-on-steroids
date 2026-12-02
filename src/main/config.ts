@@ -836,6 +836,16 @@ function withoutUnreadablePreferences(value: unknown): { config: Config; dropped
   return null;
 }
 
+/** Offline import never uses the destructive/default-recovery path of loadConfig. */
+export function parseHeadlessImportConfig(raw: unknown): Config {
+  const result = configSchema.safeParse(raw);
+  if (!result.success) throw new Error('Desktop settings are incompatible; inspect a private copy before migration.');
+  const config = result.data;
+  return { ...config, ui: { ...config.ui,
+    chatBrowser: config.ui.chatBrowser === 'cos' ? 'firefox' : config.ui.chatBrowser,
+    linuxDesktopEnabled: false } };
+}
+
 export async function loadConfig(): Promise<Config> {
   let raw: string | null = null;
   try {

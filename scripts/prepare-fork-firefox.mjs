@@ -28,7 +28,7 @@ async function verify(target, expected) {
   }
 }
 
-export async function prepareForkFirefox(source, destination = path.join(root, 'release', 'firefox-builds')) {
+async function prepareCompanion(source, destination, kind) {
   // Resolve the installation once. A Guix profile can advance while staging.
   source = await realpath(source);
   const stamp = (await readFile(path.join(source, STAMP_FILE), 'utf8')).trim();
@@ -41,14 +41,18 @@ export async function prepareForkFirefox(source, destination = path.join(root, '
     hash.update(`${name}\0`).update(bytes);
   }
   if (hash.digest('hex').slice(0, 12) !== stamp) throw new Error('Source changed during preparation');
-  const manifest = firefoxManifest(JSON.parse(canonical.get('manifest.json').toString('utf8')));
+  const original = JSON.parse(canonical.get('manifest.json').toString('utf8'));
+  const manifest = kind === 'canonical' ? original : firefoxManifest(original);
   // This is a local fork package, not the upstream signed release. Retain the
   // add-on ID (storage identity), but never point this staging at upstream updates.
-  delete manifest.browser_specific_settings.gecko.update_url;
   const expected = new Map(canonical);
-  expected.set('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2) + '\n'));
+  if (kind !== 'canonical') {
+    delete manifest.browser_specific_settings.gecko.update_url;
+    if (kind === 'node') manifest.browser_specific_settings.gecko.id = 'companion-node@fxmfxmfx.github.com';
+    expected.set('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2) + '\n'));
+    expected.set('LICENSE', await readFile(path.join(root, 'LICENSE')));
+  }
   expected.set(STAMP_FILE, Buffer.from(stamp + '\n'));
-  expected.set('LICENSE', await readFile(path.join(root, 'LICENSE')));
   if (extensionStamp(source) !== stamp) throw new Error('Source changed during preparation');
   destination = path.resolve(destination);
   await mkdir(destination, { recursive: true });
@@ -76,6 +80,10 @@ export async function prepareForkFirefox(source, destination = path.join(root, '
     return { target, stamp, version: manifest.version, source };
   } finally { await rm(stage, { recursive: true, force: true }); }
 }
+
+export const prepareCanonicalCompanion = (source, destination) => prepareCompanion(source, destination, 'canonical');
+export const prepareForkFirefox = (source, destination = path.join(root, 'release', 'firefox-builds')) => prepareCompanion(source, destination, 'firefox');
+export const prepareNodeFirefox = (source, destination = path.join(root, 'release', 'firefox-node')) => prepareCompanion(source, destination, 'node');
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv.length !== 3) throw new Error('Usage: node scripts/prepare-fork-firefox.mjs /exact/app/resources/extension');

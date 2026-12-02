@@ -1,5 +1,11 @@
 import { resolve } from 'node:path';
+import { pinShippedCompanion } from '../main/extension-path.js';
+declare const __COS_NODE_COMPANION_BUILD__: string;
 import { mkdir, lstat } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { importDesktop, verifyDesktopImport, verifyImportedTelegramToken } from './import-desktop.js';
+import { validLink } from '../main/telegram-app.js';
+import { importedTopicLedgerMatches } from '../main/telegram-topics.js';
 import { parseArgs } from 'node:util';
 import { defaultProfile, acquireProfile } from './profile.js';
 import { initNodeSecrets } from './secret-storage.js';
@@ -65,11 +71,15 @@ const help = `Chat On Steroids — Node daemon (Linux)
   init --tunnel-id ID [--folder PATH] [--keep-urls]  create a new profile for an OpenAI tunnel
   init --manual [--folder PATH] [--keep-urls]       use your own supported tunnel
   key [--provider openai|openrouter|custom]   read a provider key from stdin
+  import-desktop PATH                import a stopped desktop profile into a NEW --profile
+  activate-import                    initialize imported profile's private keyring
+  telegram-import-token              verify same bot via getMe and save token from stdin
   approve PATH                       approve a local folder (daemon stopped)
   telegram-link [--allow-control] [--include-details] [--notifications]
                                      link a bot from private stdin (daemon stopped)
   telegram-unlink                    forget bot and account (daemon stopped)
   telegram-status                    show link state (daemon stopped)
+  companion-build                    show this bundle's verified companion stamp
   check                              validate profile and required credential (daemon stopped)
   serve [--bridge-only]              run in foreground, no Electron
   --profile PATH                     select a separate private Node profile
@@ -230,6 +240,8 @@ async function serve(directory: string, bridgeOnly: boolean, showUrl: boolean): 
   // No embedded browser, native input approvals or desktop update code in this runtime.
   if (getConfig().ui.chatBrowser === 'cos' || getConfig().ui.linuxDesktopEnabled)
     throw new Error('Node mode requires an external browser and native Linux Desktop disabled.');
+  if (process.env.CLF_BRIDGE_PORTS !== '0')
+    execFileSync(process.execPath, [resolve(__dirname, '../../scripts/headless-openrc-guard.mjs')], { stdio: 'inherit' });
   process.env.COS_BROWSER_WORKSPACE = '1';
   process.env.COS_GUIX_MANAGED = '1';
   let schedules: ReturnType<typeof setInterval> | null = null;
@@ -306,7 +318,10 @@ async function main(): Promise<void> {
   if (values.help || !command) { console.log(help); return; }
   assertLinux();
   process.umask(0o077);
-  if (!['init', 'key', 'approve', 'check', 'serve', 'telegram-link', 'telegram-unlink', 'telegram-status'].includes(command) || extra.length || (command === 'approve' ? !argument : !!argument))
+  const companion = __COS_NODE_COMPANION_BUILD__;
+  pinShippedCompanion(resolve(__dirname, 'companion', companion), companion);
+  if (command === 'companion-build' && !argument && !extra.length) { console.log(companion); return; }
+  if (!['init', 'key', 'approve', 'check', 'serve', 'telegram-link', 'telegram-unlink', 'telegram-status', 'import-desktop', 'activate-import', 'telegram-import-token'].includes(command) || extra.length || (['approve', 'import-desktop'].includes(command) ? !argument : !!argument))
     throw new Error('Invalid command; use --help');
   if (command === 'init' && (Boolean(values.manual) === Boolean(values['tunnel-id']) ||
       (values['tunnel-id'] && !TUNNEL_ID_PATTERN.test(values['tunnel-id']))))
@@ -318,6 +333,14 @@ async function main(): Promise<void> {
   if (command !== 'telegram-link' && (values['allow-control'] || values['include-details'] || values.notifications)) throw new Error('Telegram options require telegram-link');
   const requested = values.profile ?? defaultProfile();
   if (command === 'init' && !values.profile) await mkdir(resolve(requested, '..'), { recursive: true, mode: 0o700 });
+  if (command === 'import-desktop') {
+    if (!values.profile) throw new Error('Specify a new --profile directory for the import.');
+    // The existing production guard also detects a still-running desktop executable.
+    execFileSync(process.execPath, [resolve(__dirname, '../../scripts/headless-openrc-guard.mjs')], { stdio: 'inherit' });
+    const result = await importDesktop(argument!, requested);
+    console.log(`Imported ${result.files} verified files; Telegram link: ${result.telegram ? 'retained' : 'absent'}. Run activate-import; re-enter credentials privately.`);
+    return;
+  }
   const owned = await acquireProfile(requested, command === 'init');
   try {
     setNodeProfile(owned.path);
@@ -333,7 +356,13 @@ async function main(): Promise<void> {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     if (command === 'init' && existingConfig) throw new Error('Profile already initialized; existing settings were not changed.');
     if (command !== 'init' && !existingConfig) throw new Error('Initialize this Node profile first.');
-    await initNodeSecrets(owned.path, command === 'init');
+    const imported = await lstat(resolve(owned.path, 'migration-receipt.json')).then(stat => stat.isFile(), () => false);
+    if (command === 'activate-import') {
+      if (!imported) throw new Error('Not an imported desktop profile.');
+      await verifyDesktopImport(owned.path);
+    }
+    await initNodeSecrets(owned.path, command === 'init' || command === 'activate-import');
+    if (command === 'activate-import') { console.log('Imported profile keyring ready. Re-enter credentials privately.'); return; }
     await loadConfig();
     if (command === 'init') {
       const config = getConfig();
@@ -352,9 +381,34 @@ async function main(): Promise<void> {
     } else if (command === 'approve') {
       await approveFolder(resolve(argument!));
       console.log('Folder approved.');
+    } else if (command === 'telegram-import-token') {
+      if (!imported) throw new Error('Not an imported desktop profile.');
+      initDurableStore(owned.path);
+      const link = validLink(await readDurable<unknown>('telegram-link', { strict: true }));
+      const ledger = await readDurable<unknown>('telegram-topics', { strict: true });
+      if (!link || (ledger && !importedTopicLedgerMatches(ledger, link))) throw new Error('Imported Telegram identity or topic ledger invalid.');
+      const token = await readKey();
+      await verifyImportedTelegramToken(token, link);
+      const previous = await getSecret('telegramBotToken');
+      if (previous && previous !== token) throw new Error('A different bot credential already exists; no credential changed.');
+      await setSecret('telegramBotToken', token);
+      console.log('Imported bot credential verified; original link and topic ledger unchanged.');
     } else if (command.startsWith('telegram-')) {
+      if (command === 'telegram-link')
+        execFileSync(process.execPath, [resolve(__dirname, '../../scripts/headless-openrc-guard.mjs')], { stdio: 'inherit' });
+      if (imported && command === 'telegram-link') {
+        initDurableStore(owned.path);
+        if (await readDurable<unknown>('telegram-link', { strict: true }))
+          throw new Error('Use telegram-import-token to preserve the existing topic bindings.');
+      }
       await telegramSetup(owned.path, command, { control: values['allow-control'] === true, details: values['include-details'] === true, notifications: values.notifications === true });
     } else {
+      if (imported && !values['bridge-only']) {
+        initDurableStore(owned.path);
+        const link = await readDurable<unknown>('telegram-link', { strict: true });
+        if (link && (!validLink(link) || !await getSecret('telegramBotToken')))
+          throw new Error('Imported Telegram link requires telegram-import-token before serving.');
+      }
       const apiKey = await getSecret(setupApiKeySlot(getConfig().tunnel.profileId));
       if (storedSecretsUnreadable()) throw new Error('Encrypted Node credentials are unreadable.');
       if (!values['bridge-only'] && getConfig().tunnel.kind === 'openai' && !apiKey)

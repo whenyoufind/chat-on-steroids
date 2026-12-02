@@ -97,6 +97,11 @@ function readState(raw: unknown): TopicState | null {
   return { scope: state.scope, enabled: state.enabled, rows, since: state.since, generalPanelId: state.generalPanelId };
 }
 
+/** Validate ownership without modifying or creating any remote topic. */
+export function importedTopicLedgerMatches(raw: unknown, link: TelegramLink): boolean {
+  return readState(raw)?.scope === scopeOf(link);
+}
+
 /** A single serialized writer. A pending creation is durable before the HTTP request:
  * Telegram has no idempotency key or list-topics endpoint, so an ambiguous response
  * must not cause another topic to be created automatically. */

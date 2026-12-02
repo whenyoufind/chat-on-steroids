@@ -1,8 +1,10 @@
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { prepareCanonicalCompanion } from './prepare-fork-firefox.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const companion = await prepareCanonicalCompanion(path.join(root, 'extension'), path.join(root, 'out/headless/companion'));
 const replacements = new Map([
   ['electron', 'platform-adapter.ts'],
   ['./cos-browser/selection.js', 'no-embedded-browser.ts'],
@@ -15,6 +17,7 @@ const result = await build({
   outfile: 'out/headless/main.cjs',
   platform: 'node', target: 'node22', format: 'cjs',
   bundle: true, packages: 'external', metafile: true,
+  define: { __COS_NODE_COMPANION_BUILD__: JSON.stringify(companion.stamp) },
   // Keep the existing CommonJS __dirname contract, including native dependencies.
   plugins: [{
     name: 'node-runtime-boundaries',
