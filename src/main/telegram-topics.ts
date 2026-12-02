@@ -13,7 +13,7 @@ export type DeliveryIssue = { origin: number; keys?: string[]; seq: number; part
 type Transcript = { since: number; cursor: number; delivered: number[]; keys?: string[]; receipt?: TranscriptReceipt; issues?: DeliveryIssue[] };
 
 type Binding = { sessionId: string; thread: number | null; number: number; name: string; answerThrough: number; lastAnswerId?: string; draft?: Draft; selection?: MobileSelection | null; lastInbound?: number; lastResult?: MobileResult | 'claimed'; panelId?: number; mirror?: MirrorReceipt; missing?: true; abandoned?: true; transcript?: Transcript; automation?: 'off' | 'goal' | 'loop' };
-type TopicState = { scope: string; enabled: boolean; rows: Binding[]; since?: number; generalPanelId?: number };
+type TopicState = { scope: string; enabled: boolean; rows: Binding[]; since?: number; generalPanelId?: number; retiredThreads?: number[] };
 type Store = { initial: unknown; save(state: TopicState): Promise<void> };
 const scopeOf = (link: TelegramLink) => JSON.stringify([link.botName, link.userId, link.chatId, link.linkedAt]);
 const validThread = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 1;
@@ -65,6 +65,7 @@ function readState(raw: unknown): TopicState | null {
   if (!state || typeof state.scope !== 'string' || typeof state.enabled !== 'boolean' || !Array.isArray(state.rows)) return null;
   if (state.since !== undefined && !natural(state.since)) return null;
   if (state.generalPanelId !== undefined && (!natural(state.generalPanelId) || state.generalPanelId === 0)) return null;
+  if (state.retiredThreads !== undefined && (!Array.isArray(state.retiredThreads) || !state.retiredThreads.every(validThread))) return null;
   const sessions = new Set<string>(), threads = new Set<number>(), numbers = new Set<number>();
   const rows: Binding[] = [];
   for (const row of state.rows) {
@@ -94,7 +95,7 @@ function readState(raw: unknown): TopicState | null {
       !Number.isSafeInteger(row.mirror.part) || row.mirror.part < 0 || !['ready', 'inflight'].includes(row.mirror.phase))) return null;
     rows.push({ ...row, answerThrough: Number.isFinite(row.answerThrough) && row.answerThrough >= 0 ? row.answerThrough : 0 });
   }
-  return { scope: state.scope, enabled: state.enabled, rows, since: state.since, generalPanelId: state.generalPanelId };
+  return { scope: state.scope, enabled: state.enabled, rows, since: state.since, generalPanelId: state.generalPanelId, retiredThreads: state.retiredThreads };
 }
 
 /** Validate ownership without modifying or creating any remote topic. */
@@ -176,11 +177,12 @@ export function createTelegramTopics(deps: {
       next.lastAnswerId = row.mirror.id;
       delete next.mirror;
     }
-    await save({ ...active, rows: active.rows.map(item => item === row ? next : item) }, link);
+    await save({ ...active, retiredThreads: [...new Set([...(active.retiredThreads ?? []), ...(row.thread === null ? [] : [row.thread])])],
+      rows: active.rows.map(item => item === row ? next : item) }, link);
   }
-  async function ensure(chat: TopicChat, link: TelegramLink, draft?: Draft, recover = false): Promise<number | undefined> {
+  async function ensure(chat: TopicChat, link: TelegramLink, draft?: Draft, recover = false, allowed = () => true): Promise<number | undefined> {
     const active = current(link);
-    if (suspended || !active?.enabled || deps.link() !== link || chat.own === false || chat.available === false) return;
+    if (suspended || !active?.enabled || deps.link() !== link || !allowed() || chat.own === false || chat.available === false) return;
     const old = active.rows.find(row => row.sessionId === chat.sessionId);
     if (old?.abandoned || old?.thread === null && (!old.missing || !recover)) return;
     if (old && old.thread !== null) {
@@ -212,9 +214,9 @@ export function createTelegramTopics(deps: {
     if (draft) pending.draft = draft; else delete pending.draft;
     const next = { ...active, rows: old ? active.rows.map(row => row === old ? pending : row) : [...active.rows, pending] };
     await save(next, link);
-    const answer = await request('createForumTopic', { chat_id: link.chatId, name: pending.name }, link, () => !suspended && (!detailed || deps.details()));
+    const answer = await request('createForumTopic', { chat_id: link.chatId, name: pending.name }, link, () => !suspended && allowed() && (!detailed || deps.details()));
     const thread = (answer?.result as { message_thread_id?: unknown } | undefined)?.message_thread_id;
-    if (answer?.ok && validThread(thread) && !active.rows.some(row => row.thread === thread)) {
+    if (answer?.ok && validThread(thread) && !active.retiredThreads?.includes(thread) && !active.rows.some(row => row.thread === thread)) {
       await save({ ...next, rows: next.rows.map(row => row === pending ? { ...pending, thread } : row) }, link);
       if (!draft && deps.onCreated) {
         const panelId = await deps.onCreated(chat, thread).catch(() => undefined);
@@ -274,13 +276,36 @@ export function createTelegramTopics(deps: {
       await save({ ...active, rows: active.rows.map(item => item === row ? { ...row, abandoned: true } : item) }, link);
       return true;
     }),
-    createDraft: (id: string, projectId: string | null, title: string) => serialize(async () => {
+    createDraft: (id: string, projectId: string | null, title: string, allowed = () => true) => serialize(async () => {
       const link = deps.link(), active = current(link);
-      if (!link || suspended || !active?.enabled) return;
+      if (!link || suspended || !active?.enabled || !allowed()) return;
       const prior = active.rows.find(row => row.sessionId === id);
       if (prior) return prior.abandoned ? undefined : prior.thread ?? undefined;
       if (active.rows.filter(row => row.draft && !row.abandoned && !row.draft.submitted).length >= 20) return;
-      return ensure({ sessionId: id, title, working: false, approval: false, automation: null }, link, { projectId, submitted: false });
+      return ensure({ sessionId: id, title, working: false, approval: false, automation: null }, link, { projectId, submitted: false }, false, allowed);
+    }),
+    /** The linked human already created this private topic in Telegram.
+     * Reserve its identity without another createForumTopic or browser send. */
+    adoptDraft: (id: string, thread: number, label: string, expectedLink: TelegramLink, allowed: () => boolean) => serialize(async () => {
+      const link = deps.link(), active = current(link);
+      if (link !== expectedLink || suspended || !active?.enabled || !validThread(thread) || !allowed() ||
+          active.retiredThreads?.includes(thread)) return false;
+      const prior = active.rows.find(row => row.thread === thread || row.sessionId === id);
+      if (prior) return prior.thread === thread && prior.sessionId === id && !prior.abandoned;
+      if (active.rows.filter(row => row.draft && !row.abandoned && !row.draft.submitted).length >= 20) return false;
+      const number = active.rows.reduce((max, row) => Math.max(max, row.number), 0) + 1;
+      const now = deps.now();
+      const row: Binding = { sessionId: id, thread, number, name: title({ sessionId: id, title: label, working: false, approval: false, automation: null }, number),
+        answerThrough: now, draft: { projectId: null, submitted: false },
+        transcript: { since: active.since ?? now, cursor: 0, delivered: [] } };
+      await save({ ...active, rows: [...active.rows, row] }, link);
+      return true;
+    }),
+    selectDraftProject: (thread: number, projectId: string | null, expectedSession: string, allowed: () => boolean) => serialize(async () => {
+      const link = deps.link(), active = current(link), row = active?.rows.find(item => item.thread === thread && !item.abandoned);
+      if (!link || suspended || !active?.enabled || row?.sessionId !== expectedSession || !row.draft || row.draft.submitted || !allowed()) return false;
+      await save({ ...active, rows: active.rows.map(item => item === row ? { ...row, draft: { projectId, submitted: false } } : item) }, link);
+      return true;
     }),
     select: (thread: number, selection: MobileSelection | null) => serialize(async () => {
       const link = deps.link(), active = current(link);
@@ -567,7 +592,7 @@ export function createTelegramTopics(deps: {
         if (epoch !== disableEpoch) return false;
         const previous = current(link);
         const since = previous?.enabled && !suspended ? previous.since ?? deps.now() : deps.now();
-        await save({ scope: scopeOf(link), enabled: true, since, generalPanelId: previous?.generalPanelId, rows: (previous?.rows ?? []).map(row =>
+        await save({ scope: scopeOf(link), enabled: true, since, generalPanelId: previous?.generalPanelId, retiredThreads: previous?.retiredThreads, rows: (previous?.rows ?? []).map(row =>
           previous?.enabled && !suspended ? row : { ...row, mirror: undefined, answerThrough: Math.max(row.answerThrough, since),
             transcript: { since, cursor: row.transcript?.cursor ?? 0, delivered: row.transcript?.delivered ?? [], keys: row.transcript?.keys, issues: row.transcript?.receipt && (row.transcript.receipt.part > 0 || row.transcript.receipt.phase === 'inflight')
               ? [...(row.transcript.issues ?? []), { origin: row.transcript.receipt.origin, seq: row.transcript.receipt.seq,

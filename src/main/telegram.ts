@@ -177,7 +177,7 @@ export const isTelegramToken = (token: string): boolean => TOKEN.test(token.trim
 type Update = {
   update_id: number;
   message?: { message_id: number; date: number; text?: string; caption?: string; document?: { file_id?: unknown; file_name?: unknown; file_size?: unknown }; voice?: { file_id?: unknown; file_size?: unknown; mime_type?: string }; photo?: Array<{ file_id?: unknown; file_size?: unknown }>; media_group_id?: string; message_thread_id?: number; is_topic_message?: boolean; chat: { id: number; type: string }; from?: { id: number; is_bot?: boolean; username?: string; first_name?: string };
-    reply_to_message?: { message_id: number } };
+    reply_to_message?: { message_id: number }; forum_topic_created?: { name?: unknown } };
   callback_query?: { id: string; data?: string; from: { id: number }; message?: { message_id: number; date?: number; chat: { id: number }; text?: string; message_thread_id?: number; is_topic_message?: boolean } };
 };
 
@@ -285,6 +285,9 @@ export function createTelegram(deps: TelegramDeps) {
   const threadExtra = (thread?: number) => thread === undefined ? {} : { message_thread_id: thread };
   const topicThread = (message: { message_thread_id?: number }) =>
     Number.isSafeInteger(message.message_thread_id) && message.message_thread_id! > 1 ? message.message_thread_id : undefined;
+  // Some Telegram clients omit the thread ID on the first message. Only an exact,
+  // recent adjacent service event from the linked human may supply that identity.
+  const topicOpeners = new Map<number, { link: TelegramLink; thread: number; date: number }>();
   async function syncTopics(force = false, all = false) {
     if (state !== 'linked' || !topics.enabled() || (!force && deps.now() < nextTopicSync)) return;
     nextTopicSync = deps.now() + 10_000;
@@ -457,9 +460,23 @@ export function createTelegram(deps: TelegramDeps) {
       }
       return;
     }
-    const thread = topicThread(message);
+    let thread = topicThread(message);
     const media = !!(message.document || message.photo || message.voice);
     const old = deps.now() - message.date * 1000 > STALE_MS;
+    const fresh = !old && Number.isSafeInteger(message.message_id) && message.message_id > 0 &&
+      message.date >= Math.floor(Math.max(link.linkedAt, topics.activationSince() ?? link.linkedAt) / 1000);
+    if (message.forum_topic_created) {
+      if (fresh && thread !== undefined && mobileMenu && topics.enabled() && !topics.binding(thread)) {
+        topicOpeners.set(message.message_id + 1, { link, thread, date: message.date });
+        while (topicOpeners.size > 32) topicOpeners.delete(topicOpeners.keys().next().value!);
+      }
+      return;
+    }
+    const opener = topicOpeners.get(message.message_id);
+    topicOpeners.delete(message.message_id);
+    const correlated = fresh && !!opener && opener.link === link && message.date >= opener.date &&
+      message.date - opener.date <= 5 && (thread === undefined || thread === opener.thread) && !message.reply_to_message;
+    if (correlated && thread === undefined) thread = opener.thread;
     const binding = thread === undefined ? undefined : topics.binding(thread);
     const nativeTask = !!deps.mobile && !!binding && (media || !name.startsWith('/'));
     // Old controls must never act on a newer turn. Only currently opted-in topic
@@ -470,8 +487,48 @@ export function createTelegram(deps: TelegramDeps) {
       return;
     }
     // A malformed topic update must not become a legacy reply in General.
-    if (message.is_topic_message && message.message_thread_id === undefined) return;
+    if (message.is_topic_message && message.message_thread_id === undefined && !correlated) return;
     if (!text && !media) return; // Topic lifecycle events are not instructions.
+    const ordinary = media || !name.startsWith('/');
+    const mayOpen = fresh && !!mobileMenu && !!deps.mobile && topics.enabled() && (ordinary || name === '/new');
+    if (mayOpen && thread !== undefined && !binding &&
+        (correlated || message.is_topic_message === true || Math.abs(message.message_id - thread) <= 1)) {
+      // Adopt the already-created topic, never create a second one. Retired and
+      // abandoned bindings remain tombstones in the durable ledger.
+      if (!deps.mobile!.allowed()) {
+        await reply(link.chatId, deps.text(STEER_TEXTS.off), threadExtra(thread), () => alive && deps.link() === link);
+        return;
+      }
+      const id = mobileInputId(link, message.message_id);
+      if (await topics.adoptDraft(id, thread, deps.text('New chat'), link, () => alive && deps.link() === link && deps.mobile!.allowed())) {
+        if (name === '/new' && !media) await mobileMenu!.handle({ kind: 'draftProjects' }, thread);
+        else {
+          await handleMobileMessage(message, thread, text, name, media, link);
+          if (alive && deps.link() === link && topics.binding(thread)?.sessionId === id && !topics.binding(thread)?.panelId)
+            await mobileMenu!.handle({ kind: 'home' }, thread);
+        }
+        return;
+      }
+    }
+    // A genuinely thread-less ordinary message from All starts a new chat too.
+    // Explicit replies retain the legacy reply routing and cannot open a chat.
+    if (mayOpen && thread === undefined && ordinary && !message.reply_to_message) {
+      if (!deps.mobile!.allowed()) {
+        await reply(link.chatId, deps.text(STEER_TEXTS.off), {}, () => alive && deps.link() === link);
+        return;
+      }
+      const id = mobileInputId(link, message.message_id);
+      const target = await topics.createDraft(id, null, deps.text('New chat'), () => alive && deps.link() === link && deps.mobile!.allowed());
+      if (target === undefined) {
+        await reply(link.chatId, deps.text('Could not create a topic. Check CoS before trying again.'), {}, () => alive && deps.link() === link);
+        return;
+      }
+      if (!alive || deps.link() !== link || topics.binding(target)?.sessionId !== id) return;
+      await handleMobileMessage(message, target, text, name, media, link);
+      if (alive && deps.link() === link && topics.binding(target)?.sessionId === id && !topics.binding(target)?.panelId)
+        await mobileMenu!.handle({ kind: 'home' }, target);
+      return;
+    }
     if (thread !== undefined && mobileMenu && deps.mobile) {
       await handleMobileMessage(message, thread, text, name, media, link);
       return;
@@ -555,7 +612,7 @@ export function createTelegram(deps: TelegramDeps) {
       }
       else {
         const pages: Record<string, MobileAction> = { '/status': { kind: 'home' }, '/help': { kind: 'home' }, '/start': { kind: 'home' },
-          '/chats': { kind: 'nav' }, '/new': { kind: 'projects' }, '/answer': { kind: 'answer' }, '/plan': { kind: 'plan' },
+          '/chats': { kind: 'nav' }, '/new': { kind: !chat && row.draft && !row.draft.submitted ? 'draftProjects' : 'projects' }, '/answer': { kind: 'answer' }, '/plan': { kind: 'plan' },
           '/model': { kind: 'models' }, '/files': { kind: 'files' }, '/history': { kind: 'history' }, '/activity': { kind: 'activity' }, '/recovery': { kind: 'recovery' }, '/workers': { kind: 'workers' }, '/automation': { kind: 'automation' } };
         if (!await mobileMenu!.handle(pages[name] ?? { kind: 'home' }, thread)) await say('Open /status for controls, or use the pinned panel.');
       }

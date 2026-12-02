@@ -771,6 +771,121 @@ describe('mobile native-topic workflow', () => {
     await t.settled();
   };
 
+  it('adopts a user-created All topic, admits its first task once and continues only that session after restart', async () => {
+    const { backend } = fakeMobile();
+    const topicState = { value: null as unknown };
+    let t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.chats.mockResolvedValue([chat('existing')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    const first = { message_thread_id: 7000, is_topic_message: true, message_id: 7001 };
+    t.queue(t.message(ME, 'First from All', first));
+    await t.settled();
+    const row = (topicState.value as any).rows.find((r: any) => r.thread === 7000);
+    expect(row).toMatchObject({ lastInbound: 7001, lastResult: 'sent', draft: { submitted: true, projectId: null } });
+    expect(backend.send).toHaveBeenCalledTimes(1);
+    expect(backend.send.mock.calls[0]![0]).toMatchObject({ sessionId: row.sessionId, inputId: row.sessionId, opening: true, text: 'First from All', projectId: null });
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    expect(t.sent().filter(m => m.text === '✓ Accepted.')).toEqual([expect.objectContaining({ message_thread_id: 7000 })]);
+    expect(row.panelId).toBeGreaterThan(0);
+    t.bot.stop();
+    t = current = fakeTelegram({ link: linked(), topicState, mobile: backend });
+    t.chats.mockResolvedValue([chat('existing'), chat(row.sessionId)]);
+    t.bot.start();
+    t.queue(t.message(ME, 'First from All', first), t.message(ME, 'Continue', { ...first, message_id: 7002 }));
+    await t.settled();
+    expect(backend.send).toHaveBeenCalledTimes(2);
+    expect(backend.send.mock.calls[1]![0]).toMatchObject({ sessionId: row.sessionId, opening: false, text: 'Continue' });
+    expect(t.sent('createForumTopic')).toHaveLength(0);
+  });
+
+  it('correlates an Android thread-less opener with its own creation event, not an existing topic', async () => {
+    const { backend } = fakeMobile();
+    const state = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState: state, mobile: backend });
+    t.chats.mockResolvedValue([chat('existing')]);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    t.queue(t.message(ME, '', { text: undefined, message_id: 8000, message_thread_id: 8000, forum_topic_created: { name: 'New Chat' } }),
+      t.message(ME, 'Android opener', { message_id: 8001 }));
+    await t.settled();
+    const row = (state.value as any).rows.find((r: any) => r.thread === 8000);
+    expect(backend.send).toHaveBeenCalledTimes(1);
+    expect(backend.send.mock.calls[0]![0]).toMatchObject({ opening: true, sessionId: row.sessionId, text: 'Android opener' });
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    expect(t.sent().filter(m => m.text === '✓ Accepted.')).toEqual([expect.objectContaining({ message_thread_id: 8000 })]);
+  });
+
+  it('creates one durable bot topic for a genuinely thread-less task and never replays it after restart', async () => {
+    const { backend } = fakeMobile();
+    const state = { value: null as unknown };
+    let t = current = fakeTelegram({ link: linked(), topicState: state, mobile: backend });
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    t.queue(t.message(ME, 'Root task', { message_id: 9001 }));
+    await t.settled();
+    const row = (state.value as any).rows[0];
+    expect(row).toMatchObject({ thread: 2001, lastInbound: 9001, lastResult: 'sent' });
+    expect(backend.send).toHaveBeenCalledTimes(1);
+    expect(t.sent('createForumTopic')).toHaveLength(1);
+    t.bot.stop();
+    t = current = fakeTelegram({ link: linked(), topicState: state, mobile: backend });
+    t.chats.mockResolvedValue([chat(row.sessionId)]);
+    t.bot.start();
+    t.queue(t.message(ME, 'Root task', { message_id: 9001 }));
+    await t.settled();
+    expect(backend.send).toHaveBeenCalledTimes(1);
+    expect(t.sent('createForumTopic')).toHaveLength(0);
+  });
+
+  it('opens /new project selection inside the user-created topic without a second topic or a prompt', async () => {
+    const { backend, project } = fakeMobile();
+    const state = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState: state, mobile: backend });
+    t.details.mockReturnValue(true);
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    t.queue(t.message(ME, '/new', { message_thread_id: 8100, message_id: 8101, is_topic_message: true }));
+    await t.settled();
+    const menu = t.sent().find(m => m.message_thread_id === 8100 && m.text.includes('Choose a project'))!;
+    expect(menu).toBeDefined();
+    const choose = menu.reply_markup.inline_keyboard.flat().find((b: any) => b.text === project.name).callback_data;
+    await press(t, choose, 8102);
+    expect((state.value as any).rows[0].draft.projectId).toBeNull();
+    await press(t, choose, 8100);
+    expect((state.value as any).rows[0].draft.projectId).toBe(project.id);
+    expect(backend.send).not.toHaveBeenCalled();
+    t.queue(t.message(ME, 'First task', { message_thread_id: 8100, message_id: 8103 }));
+    await t.settled();
+    expect(backend.send.mock.calls[0]![0]).toMatchObject({ projectId: project.id, opening: true, text: 'First task' });
+    expect(t.sent('createForumTopic')).toHaveLength(0);
+  });
+
+  it('does not open a chat for foreign, stale, disabled or malformed All updates, or explicit legacy replies', async () => {
+    const { backend } = fakeMobile();
+    const state = { value: null as unknown };
+    const t = current = fakeTelegram({ link: linked(), topicState: state, mobile: backend });
+    t.bot.start();
+    t.queue(t.message(ME, '/topics'));
+    await t.settled();
+    t.queue(t.message(STRANGER, 'foreign', { message_thread_id: 8200, is_topic_message: true }),
+      t.message(ME, 'stale', { message_thread_id: 8201, is_topic_message: true, date: Math.floor(Date.now() / 1000) - 180 }),
+      t.message(ME, 'malformed', { is_topic_message: true }),
+      t.message(ME, 'reply', { reply_to_message: { message_id: 9999 } }));
+    await t.settled();
+    backend.allowed.mockReturnValue(false);
+    t.queue(t.message(ME, 'disabled steering', { message_thread_id: 8202, is_topic_message: true }),
+      t.message(ME, 'disabled root'));
+    await t.settled();
+    expect(backend.send).not.toHaveBeenCalled();
+    expect((state.value as any).rows).toHaveLength(0);
+    expect(t.sent('createForumTopic')).toHaveLength(0);
+  });
+
   it('acknowledges durable admission once in the exact topic, distinguishing queued inputs and rejecting replays', async () => {
     const { backend } = fakeMobile();
     const t = current = fakeTelegram({ link: linked(), topicState: { value: null }, mobile: backend });
@@ -1168,7 +1283,7 @@ describe('mobile native-topic workflow', () => {
       lastInbound: 10000, lastResult: 'sent', answerThrough: prior.answerThrough
     })]);
     expect(t.sent('editMessageText').at(-1)?.reply_markup.inline_keyboard[0][0].url).toContain('/3001');
-    t.queue(t.message(ME, 'Stale thread', { message_thread_id: 2001, message_id: 10001 }),
+    t.queue(t.message(ME, 'Stale thread', { message_thread_id: 2001, message_id: 10001, is_topic_message: true }),
       t.message(ME, 'Duplicate', { message_thread_id: 3001, message_id: 10000 }),
       t.message(ME, 'Continue', { message_thread_id: 3001, message_id: 10002 }));
     await t.settled();

@@ -7,10 +7,10 @@ import { mobileText, selectionAvailable, type MobileBackend, type MobileSelectio
 
 type Chat = StatusChat & { sessionId: string; paused?: boolean };
 type Button = { text: string; callback_data: string } | { text: string; url: string };
-export const MOBILE_PAGES = ['home', 'projects', 'models', 'plan', 'nav', 'answer', 'files', 'history', 'activity', 'recovery', 'workers', 'automation'] as const;
+export const MOBILE_PAGES = ['home', 'projects', 'draftProjects', 'models', 'plan', 'nav', 'answer', 'files', 'history', 'activity', 'recovery', 'workers', 'automation'] as const;
 type Page = typeof MOBILE_PAGES[number];
 export type MobileAction = { kind: Page; page?: number; before?: number; trail?: number[] } |
-  { kind: 'open'; sessionId: string } | { kind: 'abandon'; sessionId: string } | { kind: 'new'; projectId: string | null } | { kind: 'efforts'; model: string } |
+  { kind: 'open'; sessionId: string } | { kind: 'abandon'; sessionId: string } | { kind: 'new'; projectId: string | null } | { kind: 'draftProject'; projectId: string | null; sessionId: string } | { kind: 'efforts'; model: string } |
   { kind: 'select'; selection: MobileSelection | null } | { kind: 'control'; action: ChatAction; turnId?: string } |
   { kind: 'setAutomation'; mode: 'off' | 'goal' | 'loop' } | { kind: 'stopWorker'; worker: MobileWorker } | { kind: 'messageWorker'; worker: MobileWorker } |
   { kind: 'image'; assetId: string } | { kind: 'export' } | { kind: 'exportHistory' } | { kind: 'recover' | 'ackRecovery' | 'exportRecovery'; origin: number; part: number; page?: number };
@@ -69,7 +69,7 @@ export function createMobileMenu(deps: {
     if (thread !== undefined && !chat && !row?.draft) return null;
     return { link, row, chat, chats };
   }
-  function pagination(page: number, count: number, kind: 'projects' | 'models' | 'nav' | 'recovery', thread?: number) {
+  function pagination(page: number, count: number, kind: 'projects' | 'draftProjects' | 'models' | 'nav' | 'recovery', thread?: number) {
     const current = Math.max(0, Math.min(Math.floor(page), Math.max(0, Math.ceil(count / PAGE_SIZE) - 1)));
     return { current, slice: <T>(items: T[]) => items.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE),
       controls: [...(current > 0 ? [button(t('Back'), { kind, page: current - 1 }, thread)] : []),
@@ -202,16 +202,26 @@ export function createMobileMenu(deps: {
       if (!current() || chats.some(c => c.sessionId === action.sessionId) || !await deps.topics.abandonDraft(action.sessionId)) return false;
       if (current()) await handle({ kind: 'nav' }, thread, edit);
       else if (deps.link() === link) await deps.reply(link.chatId, t('Use /chats to choose a chat. Tap its buttons or reply to its chat card to send an instruction.'));
-    } else if (action.kind === 'projects') {
+    } else if (action.kind === 'projects' || action.kind === 'draftProjects') {
+      const inPlace = action.kind === 'draftProjects';
+      if (inPlace && (thread === undefined || !row?.draft || row.draft.submitted || chat)) return false;
       if (!deps.backend.allowed()) { await show(t('Sending messages to chats from Telegram is off. Turn it on in Chat On Steroids: Settings → Phone notifications → Telegram.'), [[back]]); return true; }
       const projects = deps.details() ? await deps.backend.projects() : [];
       if (!current()) return true;
       if (!deps.details()) projects.length = 0;
-      const p = pagination(action.page ?? 0, projects.length, 'projects', thread);
+      const p = pagination(action.page ?? 0, projects.length, action.kind, thread);
+      const choose = (label: string, projectId: string | null) => button(label,
+        inPlace ? { kind: 'draftProject', projectId, sessionId: row!.sessionId } : { kind: 'new', projectId }, thread);
       await show(t('Choose a project') + (deps.details() ? '' : '\n' + t('Turn on {0}', [t('Include chat names and answers')])), [
-        [button(t('Without project'), { kind: 'new', projectId: null }, thread)],
-        ...p.slice(projects).map(p => [button(safeLabel(p.name), { kind: 'new', projectId: p.id }, thread)]), p.controls, [back]
+        [choose(t('Without project'), null)],
+        ...p.slice(projects).map(p => [choose(safeLabel(p.name), p.id)]), p.controls, [back]
       ]);
+    } else if (action.kind === 'draftProject') {
+      if (thread === undefined || chat || !row?.draft || row.draft.submitted || row.sessionId !== action.sessionId || !deps.backend.allowed()) return false;
+      if (action.projectId && (!deps.details() || !(await deps.backend.projects()).some(project => project.id === action.projectId))) return false;
+      if (!current() || !await deps.topics.selectDraftProject(thread, action.projectId, action.sessionId,
+        () => current() && deps.backend.allowed() && (!action.projectId || deps.details()))) return false;
+      if (current()) await refreshHome();
     } else if (action.kind === 'new') {
       if (!creationId || !deps.backend.allowed()) return false;
       const projects = action.projectId ? await deps.backend.projects() : [];

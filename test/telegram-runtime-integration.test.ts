@@ -202,6 +202,16 @@ it('drives the production Telegram runtime through native topics, browser receip
     expect((await input.listInputs()).find(r => r.id === mobileInputId(link, 10001))).toMatchObject({ sessionId: id, conversationId: resumedConversationId, via: 'telegram', ...selection });
     expect(calls.filter(c => c.method === 'createForumTopic')).toHaveLength(1);
     expect(calls.filter(c => c.method === 'sendMessage' && c.params.text === 'Verified final from recorder')).toHaveLength(1);
+    await say('Start fresh from All', 7001, { message_id: 7002, is_topic_message: true });
+    const newRow = (await readDurable<any>('telegram-topics')).rows.find((row: any) => row.thread === 7001);
+    expect(newRow).toMatchObject({ lastInbound: 7002, lastResult: 'sent', draft: { projectId: null, submitted: true } });
+    const allInput = (await input.listInputs()).find(r => r.id === newRow.sessionId);
+    expect(allInput).toMatchObject({ opening: true, sessionId: newRow.sessionId, via: 'telegram', text: 'Start fresh from All' });
+    expect(calls.filter(c => c.method === 'createForumTopic')).toHaveLength(1);
+    expect(acknowledgements().filter(c => c.params.message_thread_id === 7001)).toHaveLength(1);
+    await say('Start fresh from All', 7001, { message_id: 7002, is_topic_message: true });
+    expect((await input.listInputs()).filter(r => r.id === newRow.sessionId)).toHaveLength(1);
+    expect(acknowledgements().filter(c => c.params.message_thread_id === 7001)).toHaveLength(1);
   } finally {
     unsubscribe?.(); resetTelegramForTests(); resetChatModelsForTests();
     await flushDurable();
