@@ -336,7 +336,7 @@ describe('a chat tab left on Chrome\'s error page', () => {
     h.tabs.push({ id: 8, url: `https://chatgpt.com/c/${secondId}`, status: 'complete' } as Tab);
     h.sendMessage.mockImplementation(async (_tabId: number, message: any) => {
       if (message.type === 'clf-recorder-ping') {
-        if (healthy) return { ok: true, recorderVersion: 22 };
+        if (healthy) return { ok: true, recorderVersion: 23 };
         throw new Error('Could not establish connection. Receiving end does not exist.');
       }
       return { ok: true };

@@ -36,7 +36,7 @@
   // before touching the shared DOM. Otherwise old and new composer observers can continually
   // remove and reinsert each other's controls, starving transport/timers and freezing the tab.
   // A healthy incumbent in this context still wins the static/recovery injection race.
-  const RECORDER_VERSION = 22;
+  const RECORDER_VERSION = 23;
   const recorderHandle = {
     version: RECORDER_VERSION,
     healthy: () => false,
@@ -12689,7 +12689,17 @@
     for (let delay = 1_000; (!reply || (reply.ok !== true && reply.retryable === true)) &&
         Date.now() - redeemStarted < REDEEM_RETRY_WINDOW_MS; delay = Math.min(delay * 2, 4_000)) {
       if (!redeemStillCurrent()) break;
-      await new Promise(resolve => setTimeout(resolve, delay));
+      // Rendering contention is local, not a bridge outage. The browser wakes
+      // the next exact document on release; the timer is a fallback if the
+      // background page suspended or the notification raced this waiter.
+      if (reply?.error === 'rendering_busy' && attempt) {
+        await new Promise(resolve => {
+          if (attempt.renderWakePending) { attempt.renderWakePending = false; return resolve(); }
+          const finish = () => { clearTimeout(timer); if (attempt.renderWake === finish) attempt.renderWake = null; resolve(); };
+          const timer = setTimeout(finish, 250);
+          attempt.renderWake = finish;
+        });
+      } else await new Promise(resolve => setTimeout(resolve, delay));
       if (!redeemStillCurrent()) break;
       reply = await redeemOnce();
     }
@@ -15285,6 +15295,16 @@
         sendResponse({ ok: true, held: setKeepAwake(message.on === true) });
         return false;
       }
+      if (message.type === 'clf-command-render-ready') {
+        const attempt = commandAttempt;
+        const matches = !!attempt && !attempt.cancelled && attempt.id === message.id && attempt.phase === 'redeeming';
+        if (matches) {
+          if (attempt.renderWake) attempt.renderWake();
+          else attempt.renderWakePending = true;
+        }
+        sendResponse({ ok: matches });
+        return false;
+      }
       if (message.type === 'clf-route-changed') {
         // The extension saw this page take a new address. A hidden tab's own observe tick can be
         // held back for long; this observation runs now (2026-10-15).
@@ -15297,7 +15317,7 @@
       if (message.type === 'clf-recorder-ping') {
         // `busy`: this page is mid-turn or mid-handoff, so the extension must not reload under it.
         sendResponse({ ok: true, recorderVersion: RECORDER_VERSION,
-          busy: Boolean(generating || CLF_DOM.generating() || CLF_DOM.approvalWaiting() || desktopInputBusy || pluginRefreshBusy || modelCatalogBusy || pendingTools > 0) });
+          busy: Boolean(generating || CLF_DOM.generating() || CLF_DOM.approvalWaiting() || commandAttempt || job || desktopInputBusy || pluginRefreshBusy || modelCatalogBusy || pendingTools > 0) });
         return false;
       }
       if (message.type === 'clf-repair-check') {

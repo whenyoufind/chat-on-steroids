@@ -807,6 +807,7 @@ function notChosenBrowser(req: http.IncomingMessage): boolean {
  * built-in browser was chosen, and the redeem route then refused that tab's page as not chosen.
  */
 function opensNewWork(req: http.IncomingMessage, route: string, conversationId: string): boolean {
+  if (extensionReloading(req)) return false;
   const reason = notChosenBrowser(req) ? 'another browser is chosen' : staleCompanion(req) ? 'its extension is out of date' : null;
   if (!reason) return true;
   // Said only when a tab was actually waiting for this chat, and once a minute per browser and route:
@@ -3736,7 +3737,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // A message claimed since the extension's last /status is being sent: its folder is not replaced
     // under it. The extension reads `hold` and asks again on a later pass (CodeRabbit on #1901).
     // A claim still deciding (the send check can take seconds) counts too: it may take its message next.
-    if (claimsInProgress > 0 || (await listInputs()).some(inBrowserDelivery)) {
+    const inputRows = await listInputs();
+    if (claimsInProgress > 0 || inputRows.some(inBrowserDelivery)) {
       logUpdateHold('sending', 'bridge: the extension update waits: a message is being sent');
       return json(res, 200, { ready: false, hold: 'sending' }, origin);
     }
@@ -3746,12 +3748,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       logUpdateHold('app-busy', 'bridge: the extension update waits: a tool call is running in this app');
       return json(res, 200, { ready: false, hold: 'app-busy' }, origin);
     }
+    // The status snapshot can predate a newly invited worker or continuation.
+    // Check the actual command ledger immediately before changing package bytes.
+    if (commands.length > 0 || commandWrites.size > 0) {
+      logUpdateHold('commands', 'bridge: the extension update waits: a browser command is still pending');
+      return json(res, 200, { ready: false, hold: 'commands' }, origin);
+    }
+    // Older extensions could force an update after 30 minutes of generation.
+    // Keep active sessions intact even when the requesting client predates this policy.
+    if (pastBusy > 0) return json(res, 200, { ready: false, hold: 'chat-busy' }, origin);
+    if (geckoExtension(req)) return json(res, 200, { ready: false, hold: 'browser-updates-itself' }, origin);
     const prepared = prepareExtensionUpdate(extensionBuildOf(req));
     // The extension reloads now: that browser takes no new message until it is back.
     if (prepared?.ready) extensionReloads.set(browserOf(req) ?? '', Date.now() + EXTENSION_RELOAD_PAUSE_MS);
-    // An update that waited only for answering pages for long goes ahead at a quiet moment (2026-10-31);
-    // said only when it really goes ahead.
-    if (prepared?.ready && pastBusy > 0) logInfo(`bridge: the extension updates although a ChatGPT tab is still answering: it waited ${Math.round(pastBusy / 60_000)} minutes for every page to be idle, and no tool call runs and nothing is being sent now`);
     if (prepared?.ready) logInfo(`bridge: extension folder updated to build ${prepared.build}; the extension reloads itself now`);
     else if (prepared) logWarn(`bridge: could not update the extension folder to build ${prepared.build}`);
     return json(res, 200, prepared ?? { ready: false }, origin);
@@ -3831,7 +3840,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // browser was never offered it (2.1.39 release round, Windows VM). Nor a worker's tab or a
     // wake: Firefox on an old add-on opened two of three workers per run, and the redeem route
     // then refused their pages (VM, 2026-10-19).
-    const refusedAsStale = staleCompanion(req);
+    const refusedAsStale = staleCompanion(req) || extensionReloading(req);
     const takesWork = !otherBrowser && !refusedAsStale;
     const takesRevivals = takesWork && mayTakeWorkers(req);
     // Completion notices go only to a currently open prime in the chosen browser.
@@ -6054,6 +6063,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!commands.includes(command) || Date.now() - command.createdAt >= STOP_COMMAND_TIMEOUT_MS || !await stopCommandCurrent(command.spec)) return json(res, 409, { error: 'stop_turn_changed' }, origin);
       return json(res, 200, { command: describe(command, client) }, origin);
     }
+    if (extensionReloading(req)) return json(res, 503, { error: 'extension_reloading', retryable: true }, origin);
     if (revivalDeliveryProven(command)) {
       // The browser send already crossed its semantic boundary. Keep the durable command only
       // as the original 30-second liveness clock; never hand its text to any document again.

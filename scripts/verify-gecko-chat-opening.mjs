@@ -16,7 +16,8 @@ import { stageFirefoxExtension } from './stage-firefox-extension.mjs';
 
 const count = Number(process.env.COS_GECKO_CASES || 20);
 assert(Number.isInteger(count) && count > 0 && count <= 100);
-const workerMode = process.env.COS_GECKO_WORKERS === '1';
+const workerBatch = Number(process.env.COS_GECKO_WORKER_BATCH || (process.env.COS_GECKO_WORKERS === '1' ? 1 : 0));
+assert(Number.isInteger(workerBatch) && workerBatch >= 0 && workerBatch <= 16);
 const work = await mkdtemp(path.join(os.tmpdir(), 'cos-gecko-opening-'));
 const profile = path.join(work, 'profile'), extension = path.join(work, 'extension');
 const output = path.resolve('outputs/gecko-chat-opening');
@@ -24,7 +25,7 @@ await mkdir(output, { recursive: true });
 await mkdir(profile);
 const cases = new Map(), sockets = new Set(), traffic = new Map();
 const baselineRef = process.env.COS_GECKO_BASELINE_REF || null;
-const report = { engine: null, scope: 'real isolated Gecko, synthetic provider and bridge', workerMode, baselineRef, cases: [] };
+const report = { engine: null, scope: 'real isolated Gecko, synthetic provider and bridge', baselineRef, workerBatch, cases: [] };
 let current = null, browser, socket, stopping = false;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const wake = () => { for (const ws of sockets) if (ws.readyState === WebSocket.OPEN) ws.send('wake'); };
@@ -40,34 +41,41 @@ const server = http.createServer(async (req, res) => {
   if (route === '/hello') answer = { app: 'chat-on-steroids', bridge: 15, compatible: true, paired: false };
   else if (route === '/pair') answer = { token: 'isolated-fixture-token' };
   else if (route === '/status') {
-    const active = current && !current.done;
-    const placement = workerMode && active && !current.placementTaken
-      ? { id: current.id, background: true, workerWindow: true, active: false, homeConversationId: null }
-      : null;
-    if (placement) current.placementTaken = true;
+    const active = [...cases.values()].filter(item => item.worker && !item.done);
+    const placement = active.find(item => !item.placedAt);
+    if (placement) placement.placedAt = Date.now();
     answer = {
       ok: true, background: true, backgroundPlacement: 'window',
-      ...(workerMode ? { workerWindow: true, placement } : {}),
-      inputs: !workerMode && active ? [{ id: current.id, conversationId: null }] : [],
-      inputOpeningIds: !workerMode && active ? [current.id] : [],
-      inputSendingIds: !workerMode && current?.owner && active ? [current.id] : [],
-      nonDiscardableConversations: [], commandIds: workerMode && active ? [current.id] : [], managedConversations: []
+      inputs: current && !current.done ? [{ id: current.id, conversationId: null }] : [],
+      inputOpeningIds: current && !current.done ? [current.id] : [],
+      inputSendingIds: current?.owner && !current.done ? [current.id] : [],
+      nonDiscardableConversations: [], commandIds: active.map(item => item.id), managedConversations: [],
+      ...(placement ? { placement: { id: placement.id, model: 'gpt-fixture', reasoningEffort: placement.effort, background: true, active: false, workerWindow: true } } : {})
     };
-  } else if (route === '/commands/redeem' && workerMode) {
-    if (!row || row.done || !body.client || body.conversationId || (row.owner && row.owner !== body.client)) answer = { command: null };
-    else {
-      row.redeems++;
-      row.owner = body.client;
-      row.claimedAt ??= Date.now();
-      answer = { command: { id: row.id, type: 'worker', agent: 'worker-1', text: row.text, expiresAt: row.started + 120000 } };
-    }
-  } else if (route === '/commands/ack' && workerMode && row) {
+    if (active.some(item => !item.placedAt)) setTimeout(wake, 25);
+  } else if (route === '/commands/redeem') {
+    if (!row?.worker || row.done || (row.owner && row.owner !== body.client)) { res.writeHead(404); res.end('{}'); return; }
+    row.redeems++;
+    row.owner = body.client;
+    row.claimedAt ??= Date.now();
+    answer = { command: { id: row.id, type: 'worker', kind: 'open-chat', text: row.text, agent: `worker-${row.index + 1}`,
+      model: 'gpt-fixture', reasoningEffort: row.effort, conversationId: null, expiresAt: row.started + 210000 } };
+  } else if (route === '/commands/step' && row?.worker) {
+    answer = { ok: true, expiresAt: row.started + 210000 };
+  } else if (route === '/commands/ack' && row?.worker) {
     row.acks++;
     if (body.client !== row.owner || body.status !== 'sent' || body.conversationId !== row.conversation) {
-      row.error = 'invalid worker receipt: ' + String(body.status) + ' ' + String(body.error || '');
-      answer = { ok: false };
-    } else row.ackedAt ??= Date.now();
-    row.done = true;
+      row.error = body.error || 'invalid worker receipt';
+      row.done = true;
+    } else {
+      row.done = true;
+      row.ackedAt ??= Date.now();
+      // Simulate a durable receipt accepted by the bridge but its first HTTP
+      // response lost. The same receipt may retry; the native Send may not.
+      if (row.loseAck && row.acks === 1) { wake(); res.destroy(); return; }
+    }
+    answer = { ok: true, committed: true };
+    wake();
   }
   else if (route === '/input/claim') {
     if (!row || row.done || (row.owner && row.owner !== body.owner)) answer = { ok: false };
@@ -244,7 +252,7 @@ try {
     if (message.method !== 'network.beforeRequestSent' || !message.params.isBlocked) return;
     const request = message.params.request;
     const url = new URL(request.url);
-    const row = cases.get(url.searchParams.get(workerMode ? 'clf' : 'cos-input'));
+    const row = cases.get(url.searchParams.get('cos-input') || url.searchParams.get('clf'));
     if (row) { row.loads++; row.context = message.params.context; }
     const body = row ? html({ mode: row.mode, conversation: row.conversation, message: row.message })
       : url.pathname === '/api/auth/session' ? '{"user":{"name":"Fixture account"}}' : '{}';
@@ -262,55 +270,64 @@ try {
   const baselineWindows = (await bidi('browser.getClientWindows')).clientWindows;
   report.baselineWindows = baselineWindows;
   console.log('Isolated Gecko ready:', report.engine);
-  for (let index = 0; index < count; index++) {
-    // Alternate already-selected and required picker changes; frame-gated
-    // hydration is separate from timer-only hydration in the report.
-    const row = { id: randomUUID(), conversation: randomUUID(), message: randomUUID(), text: 'Isolated opening ' + index,
-      mode: process.env.COS_GECKO_MODE || ['timer', 'timer', 'frame', 'frame', 'deferred-portal'][index % 5],
-      effort: process.env.COS_GECKO_EFFORT || (index % 5 === 1 || index % 5 >= 3 ? 'high' : 'medium'),
-      loads: 0, acks: 0, authorizations: 0, redeems: 0, started: Date.now() };
-    cases.set(row.id, row); current = row; wake();
-    try { await until(() => row.done, 25000, workerMode ? 'worker receipt' : 'input receipt'); }
-    catch (error) { row.error = error.message; }
-    row.elapsedMs = (row.ackedAt || Date.now()) - row.started;
-    if (row.context) {
-      try {
-        const reply = await bidi('script.evaluate', { target: { context: row.context }, expression: 'JSON.stringify(globalThis.fixtureEvidence || null)', awaitPromise: false });
-        row.page = JSON.parse(reply.result.value || 'null');
-      } catch (error) { row.observationError = error.message; }
+  for (let start = 0; start < count; start += workerBatch || 1) {
+    const batch = [];
+    for (let index = start; index < Math.min(count, start + (workerBatch || 1)); index++) {
+      // Alternate already-selected and required picker changes; frame-gated
+      // hydration is separate from timer-only hydration in the report.
+      const row = { id: randomUUID(), index, conversation: randomUUID(), message: randomUUID(), text: 'Isolated opening ' + index,
+        mode: process.env.COS_GECKO_MODE || ['timer', 'timer', 'frame', 'frame', 'deferred-portal'][index % 5],
+        effort: process.env.COS_GECKO_EFFORT || (index % 5 === 1 || index % 5 >= 3 ? 'high' : 'medium'),
+        worker: workerBatch > 0, loseAck: workerBatch > 0 && process.env.COS_GECKO_LOSE_ACK === '1' && index % 4 === 3,
+        loads: 0, acks: 0, redeems: 0, authorizations: 0, started: Date.now() };
+      cases.set(row.id, row); batch.push(row); if (!workerBatch) current = row;
     }
-    try {
-      row.windows = await until(async () => {
-        const windows = (await bidi('browser.getClientWindows')).clientWindows;
-        const owned = windows.filter(window => !baselineWindows.some(before => before.clientWindow === window.clientWindow));
-        if (owned.length === 1 && (workerMode ? owned[0].state === 'normal' : owned[0].state === 'minimized')) return windows;
-        row.windows = windows;
-        return null;
-      }, 4000, 'owned background window restoration');
-      row.windowRestored = true;
-    } catch (error) { row.windowRestored = false; row.windowError = error.message; }
-    const userWindowUnchanged = row.windows && baselineWindows.every(before => row.windows.some(after =>
-      after.clientWindow === before.clientWindow && after.state === before.state));
-    row.baselineWindowFocusUnchanged = row.windows && baselineWindows.every(before => row.windows.some(after =>
-      after.clientWindow === before.clientWindow && after.active === before.active));
-    const contexts = (await bidi('browsingContext.getTree')).contexts;
-    row.baselineContextsUnchanged = baseline.every(id => contexts.some(context => context.context === id && context.url === 'about:blank'));
-    row.success = !!row.ackedAt && row.acks === 1 && row.loads === 1 &&
-      row.page?.sends === 1 && row.page.sentText === row.text &&
-      row.windowRestored && userWindowUnchanged && row.baselineContextsUnchanged &&
-      (workerMode ? row.redeems === 1 && row.page.markerCleaned && row.page.toggles === 0
-        : row.authorizations === 1 && row.page.sentEffort === (row.effort === 'high' ? 'extended' : 'standard') &&
-          row.page.toggles === (row.effort === 'high' ? 1 : 0));
-    report.cases.push({ ...row, owner: undefined });
-    console.log(JSON.stringify({ index, mode: row.mode, effort: row.effort, success: row.success, elapsedMs: row.elapsedMs,
-      error: row.error, loads: row.loads, page: row.page, windowRestored: row.windowRestored, windows: row.windows,
-      claim: row.claimedAt ? row.claimedAt - row.started : null }));
+    wake();
+    try { await until(() => batch.every(row => row.done && (!row.loseAck || row.acks >= 2)), workerBatch ? 120000 : 25000, 'batch receipts'); }
+    catch (error) { for (const row of batch.filter(row => !row.done || (row.loseAck && row.acks < 2))) row.error = error.message; }
+    for (const row of batch) {
+      const index = row.index;
+      row.elapsedMs = (row.ackedAt || Date.now()) - row.started;
+      if (row.context) {
+        try {
+          const reply = await bidi('script.evaluate', { target: { context: row.context }, expression: 'JSON.stringify(globalThis.fixtureEvidence || null)', awaitPromise: false });
+          row.page = JSON.parse(reply.result.value || 'null');
+        } catch (error) { row.observationError = error.message; }
+      }
+      try {
+        row.windows = await until(async () => {
+          const windows = (await bidi('browser.getClientWindows')).clientWindows;
+          const owned = windows.filter(window => !baselineWindows.some(before => before.clientWindow === window.clientWindow));
+          if (owned.length === 1 && owned[0].state === 'minimized') return windows;
+          row.windows = windows;
+          return null;
+        }, 4000, 'owned background window restoration');
+        row.windowRestored = true;
+      } catch (error) { row.windowRestored = false; row.windowError = error.message; }
+      const userWindowUnchanged = row.windows && baselineWindows.every(before => row.windows.some(after =>
+        after.clientWindow === before.clientWindow && after.state === before.state));
+      row.baselineWindowFocusUnchanged = row.windows && baselineWindows.every(before => row.windows.some(after =>
+        after.clientWindow === before.clientWindow && after.active === before.active));
+      const contexts = (await bidi('browsingContext.getTree')).contexts;
+      row.baselineContextsUnchanged = baseline.every(id => contexts.some(context => context.context === id && context.url === 'about:blank'));
+      const receiptProof = row.worker ? row.redeems === 1 && (row.loseAck ? row.acks >= 2 : row.acks === 1) : row.authorizations === 1 && row.acks === 1;
+      row.success = !!row.ackedAt && !row.error && receiptProof && row.loads === 1 &&
+        row.page?.sends === 1 && row.page.sentText === row.text &&
+        (!row.worker || row.page.sentVisibility === 'visible') &&
+        row.page.sentEffort === (row.effort === 'high' ? 'extended' : 'standard') &&
+        row.windowRestored && userWindowUnchanged && row.baselineContextsUnchanged &&
+        row.page.toggles === (row.effort === 'high' ? 1 : 0);
+      report.cases.push({ ...row, owner: undefined });
+      console.log(JSON.stringify({ index, mode: row.mode, effort: row.effort, success: row.success, elapsedMs: row.elapsedMs,
+        error: row.error, loads: row.loads, redeems: row.redeems, acks: row.acks, page: row.page, windowRestored: row.windowRestored, windows: row.windows,
+        claim: row.claimedAt ? row.claimedAt - row.started : null }));
+    }
     current = null;
     // Keep the real browser and app-owned background window for the whole run.
     // Terminal fixture conversations are not eligible for new chat reuse.
     wake();
     await delay(100);
-    if (process.env.COS_GECKO_STOP_ON_FAILURE === '1' && !row.success) break;
+    if (process.env.COS_GECKO_STOP_ON_FAILURE === '1' && batch.some(row => !row.success)) break;
   }
   report.baselineContexts = baseline.length;
   report.finalContexts = (await bidi('browsingContext.getTree')).contexts.length;
@@ -322,7 +339,7 @@ try {
     const percentile = fraction => durations[Math.ceil(durations.length * fraction) - 1];
     report.latencyMs = { min: durations[0], median: percentile(0.5), p95: percentile(0.95), max: durations.at(-1) };
   }
-  await writeFile(path.join(output, workerMode ? 'worker-verification.json' : baselineRef ? 'baseline.json' : 'verification.json'), JSON.stringify(report, null, 2));
+  await writeFile(path.join(output, baselineRef ? 'baseline.json' : workerBatch ? 'worker-verification.json' : 'verification.json'), JSON.stringify(report, null, 2));
   console.log('Summary:', report.successes, '/', report.cases.length);
   if (report.failures) process.exitCode = 1;
 } finally {

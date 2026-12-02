@@ -25,7 +25,7 @@ function worker(options: { running?: string; pings?: Array<object | null>; prepa
 }
 
 it('reloads into the offered build once everything is idle and the folder is ready', async () => {
-  const h = worker({ pings: [{ ok: true, busy: false }, null] }); // a tab without a receiver has nothing running
+  const h = worker({ pings: [{ ok: true, busy: false }, { ok: true, busy: false }] });
   await h.run();
   expect(h.call).toHaveBeenCalledWith('/extension/update', expect.objectContaining({ method: 'POST' }));
   expect(h.reload).toHaveBeenCalledTimes(1);
@@ -45,7 +45,7 @@ it.each([
 });
 
 it('waits for a generating page and for an older page that cannot say whether it is busy', async () => {
-  for (const ping of [{ ok: true, busy: true }, { ok: true, recorderVersion: 21 }]) {
+  for (const ping of [{ ok: true, busy: true }, { ok: true, recorderVersion: 21 }, null]) {
     const h = worker({ pings: [ping] });
     await h.run();
     expect(h.reload).not.toHaveBeenCalled();
@@ -139,10 +139,8 @@ it('waits when the app says a message went out since its last status (CodeRabbit
   expect(h.hold()).toBe('sending');
 });
 
-// 2026-10-31: on the maintainer's Mac a long Goal chat answered almost without a pause, so the
-// update waited on "a ChatGPT tab is still answering" for hours. After 30 minutes of waiting only for
-// answering pages it goes ahead at a moment when no tool call runs and nothing is being sent.
-it('updates past answering pages after waiting 30 minutes for them, at a moment with no tool call and nothing sent', async () => {
+// Fork policy: elapsed time is not evidence that an active page is safe to reload.
+it('never forces an update past a still-answering page even after 30 minutes', async () => {
   const clock = { now: 1_000_000 };
   const h = worker({ pings: [{ ok: true, busy: true }], clock });
   await h.run();
@@ -158,8 +156,9 @@ it('updates past answering pages after waiting 30 minutes for them, at a moment 
   await h.run(undefined, { inputs: ['i'] });
   expect(h.reload).not.toHaveBeenCalled();
   await h.run();
-  expect(h.reload).toHaveBeenCalledTimes(1);
-  expect(h.call).toHaveBeenCalledWith('/extension/update', { method: 'POST', body: JSON.stringify({ pastBusyChatsMs: 31 * 60_000 }) });
+  expect(h.reload).not.toHaveBeenCalled();
+  expect(h.call).not.toHaveBeenCalled();
+  expect(h.hold()).toBe('chat-busy');
 });
 
 it('counts the wait for answering pages per offered build', async () => {

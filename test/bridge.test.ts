@@ -1881,6 +1881,19 @@ describe('a turn\'s round outline (#942)', () => {
 // -------------------------------------------------------------------- auth
 
 describe('extension update holds', () => {
+  it('refuses to replace the extension after a worker was invited since the last status', async () => {
+    await pair();
+    await request('GET', '/status');
+    spawn({ workers: [{ task: 'pending bootstrap blocks update' }], caller: { conversationId: PRIME_CHAT } });
+    await vi.waitFor(() => expect(pendingCommands().length).toBeGreaterThan(0));
+    expect((await request('POST', '/extension/update', { body: {} })).body).toEqual({ ready: false, hold: 'commands' });
+  });
+
+  it('never applies a Chromium folder update on behalf of Firefox', async () => {
+    await pair();
+    expect((await request('POST', '/extension/update', { body: {}, engine: 'gecko' })).body).toEqual({ ready: false, hold: 'browser-updates-itself' });
+  });
+
   it('logs once per reason why the browser extension waits to update, from its status report', async () => {
     await pair();
     const lines = () => getLog().filter(entry => entry.message.includes('browser extension waits to update'));
