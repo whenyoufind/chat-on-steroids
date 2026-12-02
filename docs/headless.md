@@ -79,6 +79,83 @@ WantedBy=graphical-session.target
 
 Replace the paths with your own (use `command -v node` to find Node). The user session must already have access to the unlocked Secret Service. Run `systemctl --user daemon-reload` and `systemctl --user start chat-on-steroids-node`. Enable at login only if your desktop starts the graphical session target and the keyring is available. Do not put `--show-url` in the unit because journald retains stdout.
 
+### GNU Guix System / user Shepherd (Guix Home)
+
+On Guix, use the existing **user** Shepherd rather than systemd, OpenRC or the
+root Shepherd. Tested with Shepherd 1.0.9 and Node 26.12.1. The Guix Home
+`home-dbus-service-type` supplies the user session bus; Secret Service must be
+available and unlocked in the same graphical session. Use `libsecret` for
+`secret-tool` (it can be added to your Guix Home packages later). No FHS
+`/usr/bin/node` or hard-coded Guix store version is required.
+
+Finish the offline migration or initialize a **separate Node profile first**.
+Stop the desktop CoS and its bot poller normally. Run the initial foreground
+daemon with `serve --show-url` only in a private terminal if you need to
+register the connector, pair the companion, and stop it gracefully before
+handing ownership to Shepherd. Never use `--show-url` in a supervised service.
+
+From your graphical session, with the keyring unlocked, run:
+
+```bash
+cd ~/projects/tools/chat-on-steroids-headless-integration # or your Headless checkout
+PROFILE="${XDG_CONFIG_HOME:-$HOME/.config}/chat-on-steroids-node"
+SERVICE="${XDG_CONFIG_HOME:-$HOME/.config}/shepherd/chat-on-steroids-node.scm"
+
+# Verify this is the user Shepherd, not root's manager.
+herd status dbus
+test -f "$PROFILE/cos-node-profile-v1" || exit 1
+node scripts/headless-openrc-guard.mjs || exit 1
+mkdir -p "$(dirname "$SERVICE")"
+umask 077
+# guix shell supplies secret-tool without installing or reconfiguring anything.
+TMP=$(mktemp "$(dirname "$SERVICE")/.cos-service.XXXXXXXX")
+if guix shell libsecret -- node scripts/shepherd/prepare-service.mjs --profile "$PROFILE" >"$TMP"; then
+  mv -- "$TMP" "$SERVICE"
+else
+  rm -f -- "$TMP"
+  exit 1
+fi
+herd load root "$SERVICE"
+herd start chat-on-steroids-node
+herd status chat-on-steroids-node
+```
+
+If `secret-tool` already exists on PATH, use `node scripts/shepherd/prepare-service.mjs`
+without `guix shell libsecret --`. Alternatively pass
+`--secret-tool /absolute/path/to/secret-tool` if you have a known Guix store
+executable. To keep the dependency across garbage collections and upgrades,
+include libsecret in the Guix Home profile and regenerate the service after
+Node/Guix updates. The generated service captures only the needed session
+environment, uses absolute executables and profile paths, requires the user
+`dbus` service, and does not inherit test port overrides or arbitrary
+credential environment variables. It intentionally does not auto-respawn
+on failure (for example a locked keyring or a competing desktop instance).
+Inspect the private log instead of allowing an endless restart loop.
+
+```bash
+herd status chat-on-steroids-node
+tail -n 40 "$PROFILE/shepherd.log"
+# Once work is idle:
+herd stop chat-on-steroids-node
+herd start chat-on-steroids-node
+```
+
+The service is registered for the current Shepherd session; it does not
+modify Guix Home declarations or automatically start at the next login.
+After a new graphical login, regenerate/load the service with the current
+D-Bus/display environment and start it once the keyring is unlocked.
+Do not place it in the system/root service set. A future declarative
+Guix Home integration should retain this separation and avoid starting
+before the user's keyring is available. If desired, remove the stopped
+service with `herd unload root chat-on-steroids-node` (do not unload all services).
+
+The isolated native Shepherd smoke is available as
+`guix shell libsecret -- node scripts/shepherd/smoke.mjs` after building
+Headless. It starts a separate test Shepherd socket and a disposable
+bridge-only Node profile, then checks real start/stop/restart and lock
+release. It does not start the production service, a Telegram poller,
+an external tunnel, or touch the working profile.
+
 ### Optional OpenRC user service (Gentoo)
 
 The included user service starts the standalone Node daemon, not Electron. After building and initializing the profile, install it with:
