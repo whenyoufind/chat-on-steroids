@@ -4358,5 +4358,15 @@
   "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "Загрузите соответствующее дополнение из форка через about:debugging, затем обновите ChatGPT.",
   "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "Отключите другие копии, перезагрузите расширение из папки этого приложения, затем обновите ChatGPT.",
   "Fork extension instructions": "Инструкция по установке расширения форка",
-  "Use the matching fork add-on, not the official release.": "Используйте соответствующее дополнение из форка, а не официальный релиз."
+  "Use the matching fork add-on, not the official release.": "Используйте соответствующее дополнение из форка, а не официальный релиз.",
+  "the new chat opened but never reported back; this chat is released and keeps its saved summary": "новый чат открылся, но так и не ответил; этот чат освобождён и сохраняет свою сохранённую сводку",
+  "Answers recorded again on ChatGPT's new layout, queues that release sooner, endless reloads stopped, and Electron 45.": "Ответы снова записываются на новой раскладке ChatGPT, очереди освобождаются раньше, бесконечные перезагрузки остановлены, и Electron 45.",
+  "Answers recorded again": "Ответы снова записываются",
+  "Pages with ChatGPT's new layout no longer hide answers from the app, and Compact & Resume finishes again.": "Страницы с новой раскладкой ChatGPT больше не скрывают ответы от приложения, и Сжать и продолжить снова завершается.",
+  "Queues release sooner": "Очереди освобождаются раньше",
+  "A message waiting behind a stuck or given-up turn goes out once nothing is working.": "Сообщение, ждущее за зависшим или брошенным ходом, уходит, как только ничего не работает.",
+  "Goal and Loop let go": "Цель и Цикл отпускают вкладки",
+  "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Завершённый запуск Цель или Цикл освобождает свои вкладки браузера, а Цель больше не завершается, пока в плане есть открытые шаги.",
+  "A newer browser engine": "Более новый движок браузера",
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "Встроенный браузер теперь работает на Electron 45 (Chromium 156)."
 }

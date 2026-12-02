@@ -4273,5 +4273,15 @@
   "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "Carga el complemento correspondiente del fork mediante about:debugging y recarga ChatGPT.",
   "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "Desactiva las otras copias, vuelve a cargar la extensión desde la carpeta de esta aplicación y recarga ChatGPT.",
   "Fork extension instructions": "Instrucciones de la extensión del fork",
-  "Use the matching fork add-on, not the official release.": "Usa el complemento correspondiente del fork, no la versión oficial."
+  "Use the matching fork add-on, not the official release.": "Usa el complemento correspondiente del fork, no la versión oficial.",
+  "the new chat opened but never reported back; this chat is released and keeps its saved summary": "el chat nuevo se abrió pero nunca respondió; este chat queda liberado y conserva su resumen guardado",
+  "Answers recorded again on ChatGPT's new layout, queues that release sooner, endless reloads stopped, and Electron 45.": "Respuestas registradas de nuevo con el nuevo diseño de ChatGPT, colas que se liberan antes, recargas interminables detenidas y Electron 45.",
+  "Answers recorded again": "Respuestas registradas de nuevo",
+  "Pages with ChatGPT's new layout no longer hide answers from the app, and Compact & Resume finishes again.": "Las páginas con el nuevo diseño de ChatGPT ya no ocultan las respuestas a la app, y Compactar y continuar vuelve a terminar.",
+  "Queues release sooner": "Las colas se liberan antes",
+  "A message waiting behind a stuck or given-up turn goes out once nothing is working.": "Un mensaje que espera tras un turno atascado o abandonado sale en cuanto nada está trabajando.",
+  "Goal and Loop let go": "Objetivo y Bucle sueltan",
+  "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Una ejecución terminada de Objetivo o Bucle libera sus pestañas del navegador, y Objetivo ya no termina mientras el plan tenga pasos abiertos.",
+  "A newer browser engine": "Un motor de navegador más nuevo",
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "El navegador integrado ahora usa Electron 45 (Chromium 156)."
 }

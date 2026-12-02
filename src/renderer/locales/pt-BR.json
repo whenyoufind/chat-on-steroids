@@ -4273,5 +4273,15 @@
   "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "Carregue o complemento correspondente do fork usando about:debugging e atualize o ChatGPT.",
   "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "Desative as outras cópias, recarregue a extensão da pasta deste aplicativo e atualize o ChatGPT.",
   "Fork extension instructions": "Instruções da extensão do fork",
-  "Use the matching fork add-on, not the official release.": "Use o complemento correspondente do fork, não a versão oficial."
+  "Use the matching fork add-on, not the official release.": "Use o complemento correspondente do fork, não a versão oficial.",
+  "the new chat opened but never reported back; this chat is released and keeps its saved summary": "o novo chat abriu, mas nunca respondeu; este chat foi liberado e mantém o resumo salvo",
+  "Answers recorded again on ChatGPT's new layout, queues that release sooner, endless reloads stopped, and Electron 45.": "Respostas registradas de novo no novo layout do ChatGPT, filas que liberam mais cedo, recarregamentos sem fim interrompidos e Electron 45.",
+  "Answers recorded again": "Respostas registradas de novo",
+  "Pages with ChatGPT's new layout no longer hide answers from the app, and Compact & Resume finishes again.": "Páginas com o novo layout do ChatGPT não escondem mais as respostas do app, e o Compactar e retomar volta a terminar.",
+  "Queues release sooner": "Filas liberam mais cedo",
+  "A message waiting behind a stuck or given-up turn goes out once nothing is working.": "Uma mensagem esperando atrás de um turno travado ou abandonado sai assim que nada estiver trabalhando.",
+  "Goal and Loop let go": "Goal e Loop soltam",
+  "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Uma execução concluída de Goal ou Loop libera suas abas do navegador, e o Goal não termina mais enquanto o plano tiver passos em aberto.",
+  "A newer browser engine": "Um motor de navegador mais novo",
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "O navegador integrado agora roda no Electron 45 (Chromium 156)."
 }

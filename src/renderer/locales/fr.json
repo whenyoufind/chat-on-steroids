@@ -4273,5 +4273,15 @@
   "Load the matching fork add-on using about:debugging, then refresh ChatGPT.": "Chargez le module correspondant du fork via about:debugging, puis actualisez ChatGPT.",
   "Disable other copies and reload the extension from this app’s folder, then refresh ChatGPT.": "Désactivez les autres copies, rechargez l’extension depuis le dossier de cette application, puis actualisez ChatGPT.",
   "Fork extension instructions": "Instructions pour l’extension du fork",
-  "Use the matching fork add-on, not the official release.": "Utilisez le module correspondant du fork, pas la version officielle."
+  "Use the matching fork add-on, not the official release.": "Utilisez le module correspondant du fork, pas la version officielle.",
+  "the new chat opened but never reported back; this chat is released and keeps its saved summary": "le nouveau chat s’est ouvert mais n’a jamais répondu ; ce chat est libéré et garde son résumé enregistré",
+  "Answers recorded again on ChatGPT's new layout, queues that release sooner, endless reloads stopped, and Electron 45.": "Réponses de nouveau enregistrées avec la nouvelle mise en page de ChatGPT, files d'attente libérées plus tôt, rechargements sans fin arrêtés, et Electron 45.",
+  "Answers recorded again": "Réponses de nouveau enregistrées",
+  "Pages with ChatGPT's new layout no longer hide answers from the app, and Compact & Resume finishes again.": "Les pages avec la nouvelle mise en page de ChatGPT ne cachent plus les réponses à l'app, et Compacter et reprendre se termine de nouveau.",
+  "Queues release sooner": "Les files d'attente se libèrent plus tôt",
+  "A message waiting behind a stuck or given-up turn goes out once nothing is working.": "Un message en attente derrière un tour bloqué ou abandonné part dès que plus rien ne travaille.",
+  "Goal and Loop let go": "Goal et Loop lâchent prise",
+  "A finished Goal or Loop run frees its browser tabs, and Goal no longer ends while the plan has open steps.": "Une exécution terminée de Goal ou Loop libère ses onglets de navigateur, et Goal ne s'arrête plus tant que le plan a des étapes ouvertes.",
+  "A newer browser engine": "Un moteur de navigateur plus récent",
+  "The built-in browser now runs on Electron 45 (Chromium 156).": "Le navigateur intégré fonctionne désormais sur Electron 45 (Chromium 156)."
 }
