@@ -474,10 +474,16 @@
     "message": "Guardar e iniciar a partir do histórico"
   },
   "content_goal_waiting_specific": {
-    "message": "a aguardar um objetivo específico"
+    "message": "escolha como iniciar"
   },
   "content_goal_start_busy": {
     "message": "Termine o turno atual e limpe o campo de texto antes de iniciar um novo objetivo."
+  },
+  "content_goal_history_wait": {
+    "message": "Objetivo ativado; a aguardar uma resposta concluída registada."
+  },
+  "content_goal_start_send_failed": {
+    "message": "O primeiro envio do objetivo não foi confirmado ($1). Verifique o rascunho e a conversa antes de tentar novamente."
   },
   "content_goal_save": {
     "message": "Guardar como objetivo"

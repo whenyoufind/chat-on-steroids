@@ -468,10 +468,16 @@
     "message": "저장하고 기록에서 시작"
   },
   "content_goal_waiting_specific": {
-    "message": "구체적인 목표를 기다리는 중"
+    "message": "시작 방법 선택"
   },
   "content_goal_start_busy": {
     "message": "새 목표를 시작하기 전에 현재 응답을 끝내고 입력란을 비워 주세요."
+  },
+  "content_goal_history_wait": {
+    "message": "목표가 활성화되었습니다. 기록된 완료 응답을 기다립니다."
+  },
+  "content_goal_start_send_failed": {
+    "message": "목표의 첫 전송이 확인되지 않았습니다 ($1). 다시 시도하기 전에 초안과 채팅을 확인하세요."
   },
   "content_goal_save": {
     "message": "목표로 저장"

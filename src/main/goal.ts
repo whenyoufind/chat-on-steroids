@@ -60,7 +60,7 @@ export { GOAL_HELPER_SIZE_STATE, restoreGoalHelperSize } from './goal-helper-siz
 import { logInfo, logWarn } from './logger.js';
 import { checkAutomaticSend, sendCheckRetryMs } from './send-check.js';
 import { getSecret, secretsRevision } from './secrets.js';
-import { findSessionByConversation, getSession, readEvents, readHandoff, readRecentEvents, turnHasMcpCall } from './session/store.js';
+import { findSessionByConversation, getSession, readEvents, readHandoff, readRecentEvents, readCompletedFinal, turnHasMcpCall } from './session/store.js';
 import { foldProgress } from '../shared/session.js';
 import { modelFacingText } from '../shared/content-reference.js';
 import { supportsFinishAutomation } from '../shared/finish.js';
@@ -1318,7 +1318,7 @@ export async function setGoalSwitchNow(
           publishGoalSwitches(staged);
           const changed = was.enabled !== next.enabled || was.mode !== next.mode;
           // Only an accepted change ends the kept "goal is met"; saving it as it was does not (CodeRabbit).
-          if (changed) forgetGoalOutcome(targetConversationId);
+          if (changed || userStart === 'history' || userStart === 'objective') forgetGoalOutcome(targetConversationId);
           // #1882: a mode that later reads differently can be traced to the change that set it. A Goal
           // armed only by its objective keeps the same switch values when turned off (CodeRabbit on #2070).
           if (changed || armedBefore !== goalArmedFor(targetConversationId)) {
@@ -1610,7 +1610,7 @@ export function retireGoalDraftsFor(conversationId: string): boolean {
  * old row leaves the reply safely retryable but can never let the now-revoked text reach the
  * composer. A later page simply drafts it again from the same durable reply identity.
  */
-export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true): Promise<boolean> {
+export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true, historyStart = false): Promise<boolean> {
   const activationReply = goalReplies.get(conversationId);
   const silenceSource = (activationReply?.listenUntil ?? 0) <= Date.now() ? activationReply?.silenceSourceTurnId : undefined;
   const stillCurrent = () => (!silenceSource || goalReplies.get(conversationId) === activationReply) && current(silenceSource);
@@ -1625,6 +1625,23 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
       ? await readRecentEvents(session.id, 1, { kinds: ['turn_start', 'turn_end', 'user_message'] }) : [];
     if (!stillCurrent() || control !== goalSwitches.get(conversationId) || !goalArmedFor(conversationId) ||
         (session?.activeTurnId && session.activeTurnId !== silenceSource)) return false;
+    if (historyStart && session?.conversationId === conversationId && !session.activeTurnId) {
+      // Explicit history start may recover a stable final recorded while Goal was
+      // off or before the reply ledger existed. Never infer a final from DOM text,
+      // an old reply row, or a synthetic turn id without a canonical message.
+      const final = await readCompletedFinal(session.id, conversationId);
+      const owns = () => stillCurrent() && control === goalSwitches.get(conversationId) && goalArmedFor(conversationId);
+      if (!owns()) return false;
+      if (final) {
+        const previous = goalReplies.get(conversationId);
+        if (!previous || previous.replyId !== final.messageId) {
+          await acceptGoalReplyNow({ conversationId, sessionId: session.id,
+            replyId: final.messageId, turnId: final.turnId ?? `reply:${final.messageId}`.slice(0, 200),
+            eventSeq: final.contentSeq, blocked: false, current: owns });
+        }
+        if (!owns() || goalReplies.get(conversationId)?.replyId !== final.messageId) return false;
+      }
+    }
     const held = goalReplies.get(conversationId);
     if (held?.silencePro && !loopAfterTurnFor(conversationId)) return false;
     if ((end?.kind === 'user_message' || end?.kind === 'turn_start') && (!held || held.eventSeq <= end.seq)) return false;

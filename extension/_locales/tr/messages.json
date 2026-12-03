@@ -471,10 +471,16 @@
     "message": "Kaydet ve geçmişten başlat"
   },
   "content_goal_waiting_specific": {
-    "message": "belirli bir hedef bekleniyor"
+    "message": "başlatma yöntemini seçin"
   },
   "content_goal_start_busy": {
     "message": "Yeni bir hedef başlatmadan önce mevcut turu bitirin ve yazma alanını temizleyin."
+  },
+  "content_goal_history_wait": {
+    "message": "Hedef etkin; kaydedilmiş tamamlanmış bir yanıt bekleniyor."
+  },
+  "content_goal_start_send_failed": {
+    "message": "İlk hedef gönderimi doğrulanamadı ($1). Tekrar denemeden önce taslağı ve sohbeti kontrol edin."
   },
   "content_goal_save": {
     "message": "Hedef olarak kaydet"

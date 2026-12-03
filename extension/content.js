@@ -8087,7 +8087,7 @@
                     ? t('content_mode_note_loop', 'replies for ever')
                     : position === 'goal'
                       ? goal?.waitingForUserStart
-                        ? t('content_goal_waiting_specific', 'waiting for a specific goal')
+                        ? t('content_goal_waiting_specific', 'choose how to start')
                         : t('content_mode_note_goal', 'replies until goal reached')
                       : t('content_mode_note_off', 'no replies written here'),
             warn: (!hasKey && !goalUnknown) || fenced,
@@ -8811,7 +8811,7 @@
    * and then flips back is how a user learns not to trust the control.
    */
   async function setSetting(key, on, historyStart = false) {
-    if (menuBusy) return;
+    if (menuBusy || (objectiveBusy && (key === 'goal' || key === 'loop'))) return;
     if (
       key === 'autoCompact' &&
       goalConfig &&
@@ -8821,17 +8821,26 @@
     }
     const targetEpoch = epoch;
     const target = conversationId;
+    const onTarget = () => alive && epoch === targetEpoch && conversationId === target && CLF_DOM.conversationId() === target;
     menuBusy = true;
+    objectiveError = '';
     renderMenu();
     try {
+      if (historyStart && target) {
+        await refreshFiber();
+        if (!onTarget()) return;
+        observe();
+        await flush();
+        if (!onTarget()) return;
+      }
       const reply = await ask({
         type: 'settings_set',
         ...(conversationId ? { conversationId } : {}),
         [key]: on,
         ...(key === 'goal' && on && conversationId ? (historyStart ? { historyStart: true } : { userStart: true }) : {})
       });
-      if (alive && epoch === targetEpoch && conversationId === target &&
-          CLF_DOM.conversationId() === target && reply && reply.ok === true && reply.data) {
+      if (!onTarget()) return;
+      if (reply && reply.ok === true && reply.data) {
         context = readContext(reply.data.context) || context;
         if (reply.data.goal) {
           goalConfig = { ...(goalConfig || {}), ...reply.data.goal };
@@ -8841,8 +8850,18 @@
             goalTurnId = null;
             goalTicketId = null;
             goalConfig = { ...goalConfig, draft: null, pending: null };
+            setGoalPhase('');
+            if (historyStart) {
+              if (reply.data.goal.historyStartStatus === 'waiting') {
+                objectiveError = t('content_goal_history_wait', 'Goal is enabled; waiting for a recorded completed answer.');
+              } else {
+                closeMenu();
+              }
+            }
           }
         }
+      } else if (historyStart) {
+        objectiveError = replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer');
       }
     } finally {
       menuBusy = false;
@@ -8862,7 +8881,7 @@
    * makes Off mean off here rather than deferring to the task still saved beside it.
    */
   async function setMode(next, now) {
-    if (menuBusy || next === now) return;
+    if (menuBusy || objectiveBusy || next === now) return;
     if (next === 'goal') return void setSetting('goal', true);
     if (next === 'loop') return void setSetting('loop', true);
     return void setSetting(now === 'loop' ? 'loop' : 'goal', false);
@@ -8969,7 +8988,7 @@
       const userStart = which === 'goal' && Boolean(goal) && !historyStart;
       if (userStart && (generating || CLF_DOM.generating() || goalBusy || nativeBusy || job?.busy ||
           desktopInputBusy || pendingTools > 0 || !CLF_DOM.composerVisible() || CLF_DOM.hasComposerAttachments() ||
-          ((CLF_DOM.composerText() || '').trim() && (CLF_DOM.composerText() || '').trim() !== goal))) {
+          ((CLF_DOM.composerText() || '').trim() && sendText(CLF_DOM.composerText()) !== sendText(goal)))) {
         objectiveError = t('content_goal_start_busy', 'Finish the current turn and clear the composer before starting a new goal.');
         return;
       }
@@ -9021,28 +9040,59 @@
         appendGoalMarkerForUserSend();
         const prepared = CLF_DOM.captureComposerDraft(CLF_DOM.composerText() || '', onTarget);
         setGoalPhase('sending');
-        let acceptedQuestion = null;
-        const sent = await sendSubmittedText(() => idle() && prepared.current(), true, current => {
-          if (!current()) return false;
-          rememberUserSend(true);
-          return true;
-        }, (message, route) => {
-          if (!onTarget() || route !== where.id || !message?.id) return false;
-          acceptedQuestion = message.id;
-          return true;
-        }, matchesSubmittedBootstrap, 30_000, null, currentCoreMention(),
-          clickedAt => sentRequestSince(clickedAt, targetEpoch), false, onTarget);
-        if (!onTarget()) return;
-        if (sent && acceptedQuestion) {
-          const receipt = await ask({ type: 'goal_objective', conversationId: where.id, startToken, startReceipt: acceptedQuestion });
-          if (onTarget() && receipt?.ok && receipt.data?.started === true) {
-            goalConfig = { ...goalConfig, waitingForUserStart: false };
-            setGoalPhase('');
-            void pullActivity();
-            return;
+        let acceptedQuestion = null, authorized = false, refusal = '';
+        try {
+          // Follow an identical React editor remount only before authorization.
+          await Promise.resolve();
+          const draftCurrent = () => prepared.current() || (!authorized && prepared.rebind() && prepared.current());
+          if (!idle() || !draftCurrent()) refusal = 'draft-changed';
+          else {
+            // Like desktop delivery, prove the exact draft at authorization. After
+            // that CLF_DOM.send itself owns the editor/text/control checks and its
+            // single Core mention edit. Rechecking the original pre-mention lease
+            // would reject the very chip that this operation just inserted.
+            const sent = await sendSubmittedText(() => idle() && (authorized || prepared.current()), true, current => {
+              if (!current() || !prepared.current()) return false;
+              rememberUserSend(true);
+              if (!prepared.current()) return false;
+              authorized = true;
+              return true;
+            }, (message, route) => {
+              if (!onTarget() || route !== where.id || !message?.id) return false;
+              acceptedQuestion = message.id;
+              return true;
+            }, matchesSubmittedBootstrap, 30_000, why => { refusal = why; }, currentCoreMention(),
+              clickedAt => {
+                const sent = sentRequestSince(clickedAt, targetEpoch);
+                const proof = sent && acceptedNativeSends.get(sent.id);
+                return proof?.conversationId === where.id ? sent : null;
+              }, false, onTarget);
+            if (!onTarget()) return;
+            if (sent && acceptedQuestion) {
+              // The exact receipt is idempotent. Retry its transport, never native Send.
+              for (let attempt = 0; attempt < 3 && onTarget(); attempt++) {
+                const receipt = await ask({ type: 'goal_objective', conversationId: where.id, startToken, startReceipt: acceptedQuestion });
+                if (!onTarget()) return;
+                if (receipt?.ok && receipt.data?.started === true) {
+                  goalConfig = { ...goalConfig, waitingForUserStart: false };
+                  setGoalPhase('');
+                  void pullActivity();
+                  return;
+                }
+                if (receipt?.status === 409 || (receipt?.status >= 400 && receipt.status < 500)) break;
+                if (attempt < 2) await sleep(250);
+              }
+              refusal = 'receipt-not-confirmed';
+            }
           }
+        } finally {
+          prepared.dispose();
         }
-        if (onTarget()) setGoalPhase('sending', 'Goal is waiting for its exact user Send receipt; no automatic continuation was authorized.');
+        if (onTarget()) {
+          const reason = refusal || 'not-accepted';
+          void ask({ type: 'page_note', note: 'goal-start-send', reason, conversationId: where.id }).catch(() => undefined);
+          setGoalPhase('sending', t('content_goal_start_send_failed', 'Goal did not confirm the first Send ($1). Check the draft and chat before retrying.', reason));
+        }
         return;
       }
       if (which === 'goal') {
@@ -9443,7 +9493,7 @@
       stop.setAttribute('role', 'radio');
       stop.setAttribute('aria-checked', option.value === mode.value ? 'true' : 'false');
       stop.textContent = option.label;
-      stop.disabled = menuBusy || mode.disabled === true;
+      stop.disabled = menuBusy || objectiveBusy || mode.disabled === true;
       if (option.hint) stop.setAttribute('data-clf-tip', option.hint);
       if (!mode.disabled) {
         stop.addEventListener('click', (event) => {
@@ -9461,7 +9511,7 @@
     note.textContent = mode.note;
     if (mode.warn) note.dataset.clfWarn = '1';
     box.append(note);
-    if (mode.value === 'goal' && !mode.disabled && composerChat().state === 'chat') {
+    if (mode.value === 'goal' && !mode.disabled && !menuEditing && composerChat().state === 'chat') {
       const start = document.createElement('button');
       start.type = 'button';
       start.className = 'clf-goal-start-choice clf-goal-history-start';
@@ -9473,17 +9523,6 @@
         if (composerChat().state === 'chat') void setSetting('goal', true, true);
       });
       box.append(start);
-      const manual = document.createElement('button');
-      manual.type = 'button';
-      manual.className = 'clf-goal-start-choice clf-goal-manual-start';
-      manual.textContent = t('content_goal_manual_start', 'Wait for a specific goal');
-      manual.disabled = menuBusy || objectiveBusy;
-      manual.addEventListener('click', event => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (composerChat().state === 'chat') void setSetting('goal', true);
-      });
-      box.append(manual);
     }
     return box;
   }
@@ -9547,7 +9586,9 @@
         plus.textContent = objective.summary ? '✎' : '+';
         plus.setAttribute('aria-hidden', 'true');
         const word = document.createElement('span');
-        word.textContent = objectiveBusy ? t('content_working', 'working…') : action.label;
+        word.textContent = objectiveBusy ? t('content_working', 'working…') :
+          action.mode === 'goal' && !objective.summary && composerChat().state === 'chat'
+            ? t('content_goal_add_specific', 'add specific goal') : action.label;
         link.append(word, plus);
         link.addEventListener('click', (event) => {
           event.preventDefault();
@@ -9610,24 +9651,11 @@
       event.stopPropagation();
       closeObjectiveEditor();
     });
-    const automatic = objective.mode === 'goal' && composerChat().state === 'chat' ? document.createElement('button') : null;
-    if (automatic) {
-      automatic.type = 'button';
-      automatic.className = 'clf-goal-save-history';
-      automatic.textContent = t('content_goal_save_history', 'Save and start from history');
-      automatic.disabled = save.disabled;
-      automatic.addEventListener('click', event => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (composerChat().state === 'chat') void saveObjective(menuDraft, objective.mode, true);
-      });
-    }
     // Typing does not repaint the sheet — it would take the caret with it — so the one thing
     // in it that depends on what has been typed is kept in step by hand.
     input.addEventListener('input', () => {
       menuDraft = input.value;
       save.disabled = objectiveBusy || !menuDraft.trim() || objective.savable === false;
-      if (automatic) automatic.disabled = save.disabled;
     });
     // On the row rather than on Save, for the same reason as the link above: the button this
     // explains is disabled, and a disabled button is deaf to the pointer.
@@ -9635,7 +9663,6 @@
       buttons.setAttribute('data-clf-tip', t('content_task_pick_mode_first', 'Pick Goal or Loop above first — Off writes nothing.'));
     }
     buttons.append(save);
-    if (automatic) buttons.append(automatic);
     buttons.append(cancel);
     if (objective.text) {
       const clear = document.createElement('button');
@@ -10098,7 +10125,7 @@
     // so the first two steps of the ordinary run simply did not happen; saying "sending the
     // answer to OpenRouter" about a chat with no answer in it yet would be describing a
     // different run entirely.
-    if (goal.opening) {
+    if (goal.opening || (goal.waitingForUserStart && goal.phase === 'sending' && !draft)) {
       if (goal.phase === 'sending') return {
         stage: t('content_goal_sending_to_chatgpt', 'Sending it to ChatGPT'),
         detail: '',

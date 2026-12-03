@@ -468,10 +468,16 @@
     "message": "保存して履歴から開始"
   },
   "content_goal_waiting_specific": {
-    "message": "具体的な目標を待機中"
+    "message": "開始方法を選択"
   },
   "content_goal_start_busy": {
     "message": "新しい目標を開始する前に、現在のターンを終了して入力欄を空にしてください。"
+  },
+  "content_goal_history_wait": {
+    "message": "目標は有効です。記録された完了済みの回答を待っています。"
+  },
+  "content_goal_start_send_failed": {
+    "message": "目標の初回送信を確認できませんでした ($1)。再試行前に下書きとチャットを確認してください。"
   },
   "content_goal_save": {
     "message": "ゴールとして保存"

@@ -468,10 +468,16 @@
     "message": "儲存並從歷史記錄開始"
   },
   "content_goal_waiting_specific": {
-    "message": "正在等待具體目標"
+    "message": "選擇啟動方式"
   },
   "content_goal_start_busy": {
     "message": "開始新目標前，請結束目前的回合並清空輸入框。"
+  },
+  "content_goal_history_wait": {
+    "message": "目標已啟用，正在等待已記錄的完整回覆。"
+  },
+  "content_goal_start_send_failed": {
+    "message": "未能確認首次目標傳送（$1）。重試前請檢查草稿和聊天。"
   },
   "content_goal_save": {
     "message": "儲存為目標"

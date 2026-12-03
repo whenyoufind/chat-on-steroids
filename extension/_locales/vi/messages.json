@@ -468,10 +468,16 @@
     "message": "Lưu và bắt đầu từ lịch sử"
   },
   "content_goal_waiting_specific": {
-    "message": "đang chờ mục tiêu cụ thể"
+    "message": "chọn cách bắt đầu"
   },
   "content_goal_start_busy": {
     "message": "Hoàn tất lượt hiện tại và xóa nội dung ô soạn thảo trước khi bắt đầu mục tiêu mới."
+  },
+  "content_goal_history_wait": {
+    "message": "Mục tiêu đã bật; đang chờ phản hồi hoàn chỉnh được ghi lại."
+  },
+  "content_goal_start_send_failed": {
+    "message": "Chưa xác nhận gửi mục tiêu lần đầu ($1). Kiểm tra bản nháp và cuộc trò chuyện trước khi thử lại."
   },
   "content_goal_save": {
     "message": "Lưu làm Goal"

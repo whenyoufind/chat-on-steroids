@@ -474,10 +474,16 @@
     "message": "Enregistrer et démarrer depuis l’historique"
   },
   "content_goal_waiting_specific": {
-    "message": "en attente d’un objectif précis"
+    "message": "choisissez comment démarrer"
   },
   "content_goal_start_busy": {
     "message": "Terminez le tour en cours et videz le champ de saisie avant de démarrer un nouvel objectif."
+  },
+  "content_goal_history_wait": {
+    "message": "Objectif activé ; en attente d’une réponse terminée enregistrée."
+  },
+  "content_goal_start_send_failed": {
+    "message": "Premier envoi de l’objectif non confirmé ($1). Vérifiez le brouillon et le chat avant de réessayer."
   },
   "content_goal_save": {
     "message": "Enregistrer comme Goal"

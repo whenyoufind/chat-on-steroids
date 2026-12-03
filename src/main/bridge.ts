@@ -3171,7 +3171,7 @@ async function pendingStopCommands(): Promise<Array<{ id: string; conversationId
   return pending;
 }
 /** Switch activation cannot spend a live generation or silence-recovery window. */
-function activateConversationGoalReply(id: string, active: boolean): Promise<boolean> {
+function activateConversationGoalReply(id: string, active: boolean, historyStart = false): Promise<boolean> {
   const grant = activeUntil.get(id);
   const idle = (silenceSourceTurnId?: string) => {
     const live = liveConversations().find(row => row.conversationId === id);
@@ -3179,7 +3179,7 @@ function activateConversationGoalReply(id: string, active: boolean): Promise<boo
       (!chatIsWorking(id) || (!!silenceSourceTurnId && live?.activeTurnId === silenceSourceTurnId)) &&
       observationWritesInFlight === 0 && (!grant || grant.until <= Date.now());
   };
-  return setGoalReplyActiveNow(id, active, idle);
+  return setGoalReplyActiveNow(id, active, idle, historyStart);
 }
 
 /** Both UIs write the existing objective/switch/ticket authorities in the same order. */
@@ -3203,7 +3203,7 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
   await assertCurrent();
   try {
     await activateConversationGoalReply(id,
-      userStart !== true && goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id)));
+      userStart !== true && goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id)), userStart === 'history');
     forgetGoalWatch(id);
   } catch { throw new Error('goal_ticket_not_durable'); }
   notifyBrowserActivity(id);
@@ -6047,7 +6047,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // On (including Goal <-> Loop) re-arms the latest stable final under the new mode.
           await activateConversationGoalReply(
             chatId,
-            userStart !== true && chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode))
+            userStart !== true && chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode)),
+            userStart === 'history'
           );
           forgetGoalWatch(chatId);
         } catch (err) {
@@ -6083,6 +6084,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           own: chatSwitch !== null,
           mode: chatSwitch ? chatSwitch.mode : next.goal.mode,
           waitingForUserStart: !!settingsConversation && goalWaitingForUserStart(settingsConversation),
+          ...(userStart === 'history' && settingsConversation ? {
+            historyStartStatus: goalPendingReplyFor(settingsConversation) ? 'started' : 'waiting'
+          } : {}),
           ...goalProgressFor(chatSwitch ? chatSwitch.mode : next.goal.mode),
           hasKey: await goalKeyPresent(chatSwitch ? chatSwitch.mode : next.goal.mode)
         }
@@ -6349,6 +6353,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     } catch (err) {
       if ((err as Error).message === 'body_too_large') return tooLarge(res, origin);
       return json(res, 400, { error: 'bad_request' }, origin);
+    }
+    if (body?.['note'] === 'goal-start-send') {
+      const chat = conversationId(body['conversationId']);
+      const reason = typeof body['reason'] === 'string' && /^[a-z][a-z-]{0,40}$/.test(body['reason']) ? body['reason'] : null;
+      if (!chat || !reason) return json(res, 400, { error: 'bad_request' }, origin);
+      const key = `goal-start-send|${chat}|${reason}`;
+      const now = Date.now();
+      if (now - (pageNotesLogged.get(key) ?? 0) >= 60_000) {
+        notePageNoteLogged(key, now);
+        logWarn(`bridge: specific Goal start in ${chat} did not complete native Send — ${reason}`);
+      }
+      return json(res, 200, { ok: true }, origin);
     }
     if (body?.['note'] === 'input-held') {
       const reason = typeof body['reason'] === 'string' && Object.hasOwn(HELD_INPUT_REASONS, body['reason']) ? body['reason'] : null;

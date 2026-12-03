@@ -18548,6 +18548,24 @@ describe('the goal loop over the bridge', () => {
     expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).not.toBeNull();
   });
 
+  it('starts Goal from a canonical completed history answer with no existing reply obligation', async () => {
+    await pair();
+    const chat = randomUUID();
+    const now = Date.now() - 1000;
+    await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time: now, text: 'existing task', messageId: 'old-question' },
+      { kind: 'turn_start', time: now + 1, turnId: 'old-turn' },
+      { kind: 'turn_end', time: now + 2, turnId: 'old-turn', outcome: 'completed' },
+      { kind: 'assistant_message', time: now + 3, turnId: 'old-turn', messageId: 'old-answer', text: 'Answer', final: true, state: 'final' }
+    ] } });
+    const session = await findSessionByConversation(chat);
+    expect(await sessionStoreModule.readCompletedFinal(session!.id, chat)).toMatchObject({ messageId: 'old-answer' });
+    expect(goalPendingReplyFor(chat)).toBeNull();
+    const switched = await request('POST', '/settings', { body: { conversationId: chat, goal: true, historyStart: true } });
+    expect(switched.status).toBe(200);
+    expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: 'old-answer', turnId: 'old-turn' });
+  });
+
   it('switches an existing Goal explicitly between native prompt and history start', async () => {
     await pair();
     const chat = randomUUID();

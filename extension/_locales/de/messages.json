@@ -471,10 +471,16 @@
     "message": "Speichern und aus dem Verlauf starten"
   },
   "content_goal_waiting_specific": {
-    "message": "wartet auf ein konkretes Ziel"
+    "message": "Startart auswählen"
   },
   "content_goal_start_busy": {
     "message": "Beenden Sie die aktuelle Antwort und leeren Sie das Eingabefeld, bevor Sie ein neues Ziel starten."
+  },
+  "content_goal_history_wait": {
+    "message": "Ziel aktiviert; wartet auf eine aufgezeichnete abgeschlossene Antwort."
+  },
+  "content_goal_start_send_failed": {
+    "message": "Erste Zielnachricht nicht bestätigt ($1). Prüfen Sie Entwurf und Chat vor dem erneuten Versuch."
   },
   "content_goal_save": {
     "message": "Als Goal speichern"

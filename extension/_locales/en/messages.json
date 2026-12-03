@@ -471,10 +471,16 @@
     "message": "Save and start from history"
   },
   "content_goal_waiting_specific": {
-    "message": "waiting for a specific goal"
+    "message": "choose how to start"
   },
   "content_goal_start_busy": {
     "message": "Finish the current turn and clear the composer before starting a new goal."
+  },
+  "content_goal_history_wait": {
+    "message": "Goal is enabled; waiting for a recorded completed answer."
+  },
+  "content_goal_start_send_failed": {
+    "message": "Goal did not confirm the first Send ($1). Check the draft and chat before retrying."
   },
   "content_goal_save": {
     "message": "Save as goal"

@@ -24645,34 +24645,70 @@ describe('the goal loop', () => {
     expect(live.document.querySelector('.clf-account-settings')).toBeNull();
   });
 
-  it('offers history start for an existing Goal and does not send its objective as a native prompt', async () => {
+  it('offers exactly two existing Goal starts, with no redundant wait or history-save button', async () => {
     live = await harness(`https://chatgpt.com/c/${CHAT}`, {
       ...goalReplies(),
-      goal_objective: message => ({ ok: true, data: { objective: message.text, enabled: true, mode: 'goal' } }),
-      settings_set: () => ({ ok: true, data: { goal: { enabled: true, own: true, mode: 'goal', waitingForUserStart: false, hasKey: true } } })
+      settings_set: () => ({ ok: true, data: { goal: { enabled: true, own: true, mode: 'goal', waitingForUserStart: false, hasKey: true, historyStartStatus: 'started' } } })
     });
     const prior = assistantTurn(live.document, 'prior-turn', []);
     prose(live.document, prior, 'prior-answer', 'An existing assistant answer');
     await live.hook.pullActivity();
-    live.hook.observe();
-    await settle();
+    live.hook.observe(); await settle();
     const sends = watchSend(live.document);
     live.hook.injectControl(); live.hook.toggleMenu();
+    expect(live.document.querySelectorAll('.clf-goal-history-start')).toHaveLength(1);
+    expect(live.document.querySelectorAll('.clf-goal-manual-start')).toHaveLength(0);
+    expect(live.document.querySelectorAll('.clf-menu-goal-link')).toHaveLength(1);
+    expect(live.document.querySelector('.clf-menu-goal-link')?.textContent).toContain('add specific goal');
     (live.document.querySelector('.clf-goal-history-start') as HTMLButtonElement).click();
     await settle();
     expect(live.sent.filter(message => message.type === 'settings_set')).toMatchObject([
       { conversationId: CHAT, goal: true, historyStart: true }
     ]);
+    expect(live.sent.filter(message => message.type === 'goal_objective')).toEqual([]);
+    expect(sends()).toBe(0);
+    live.hook.toggleMenu();
+    (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
+    expect(live.document.querySelector('.clf-goal-save-history')).toBeNull();
+    expect(live.document.querySelector('.clf-goal-history-start')).toBeNull();
+  });
+
+  it('sends a multiline specific Goal with its own Core mention exactly once', async () => {
+    const objective = 'Finish the existing task.\n\n1. Keep the tests green.\n2. Do not lose work.';
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      status: () => ({ connected: true, paired: true, port: 8765, pending: 0, connectorNames: {
+        core: 'Chat On Steroids Core (Windows)', desktop: 'Chat On Steroids Desktop (Windows)', plugins: 'Chat On Steroids Plugins (Windows)' } }),
+      goal_objective: message => ({ ok: true, data: message.startReceipt ? { started: true } :
+        { objective: message.text, enabled: true, mode: 'goal', startToken: 'fixture-token' } })
+    });
+    const prior = assistantTurn(live.document, 'prior-turn', []);
+    prose(live.document, prior, 'prior-answer', 'An existing assistant answer');
+    await live.hook.pullActivity(); live.hook.observe(); await settle();
+    live.window.dispatchEvent(new live.window.MessageEvent('message', {
+      source: live.window as unknown as Window, origin: 'https://chatgpt.com',
+      data: { type: 'cos-core-mention', candidates: [{ name: 'Chat On Steroids Core (Windows)', path: 'app://asdk_app_win_core' }], pluginList: true }
+    }));
+    const sends = watchSend(live.document);
+    let mentions: string[] = [];
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      mentions = [...live!.document.querySelectorAll('#prompt-textarea [app-mention-path]')].map(node => node.getAttribute('app-mention-path')!);
+      userTurn(live!.document, 'specific-multiline-question', objective, { sent: false });
+      startGenerating(live!.document, { send: false });
+    });
+    live.hook.injectControl(); live.hook.toggleMenu();
     (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
     const box = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
-    box.value = 'Continue the previous task';
+    box.value = objective;
     box.dispatchEvent(new live.window.Event('input', { bubbles: true }));
-    (live.document.querySelector('.clf-goal-save-history') as HTMLButtonElement).click();
-    await settle(800);
+    (live.document.querySelector('.clf-menu-goal-save') as HTMLButtonElement).click();
+    await settle(1800);
+    expect(sends()).toBe(1);
+    expect(mentions).toEqual(['app://asdk_app_win_core']);
     expect(live.sent.filter(message => message.type === 'goal_objective')).toMatchObject([
-      { conversationId: CHAT, text: 'Continue the previous task', mode: 'goal', historyStart: true }
+      { conversationId: CHAT, text: objective, mode: 'goal', userStart: true },
+      { conversationId: CHAT, startToken: 'fixture-token', startReceipt: 'm-specific-multiline-question' }
     ]);
-    expect(sends()).toBe(0);
   });
 
   it('starts a specific Goal in an existing chat with the user text rather than a helper draft', async () => {
