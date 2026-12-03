@@ -461,6 +461,21 @@
   "content_goal_retrying__one": {
     "message": "Hedef $1 saniye içinde yeniden denenecek"
   },
+  "content_goal_history_start": {
+    "message": "Sohbet geçmişinden otomatik başlat"
+  },
+  "content_goal_manual_start": {
+    "message": "Belirli bir hedef bekle"
+  },
+  "content_goal_save_history": {
+    "message": "Kaydet ve geçmişten başlat"
+  },
+  "content_goal_waiting_specific": {
+    "message": "belirli bir hedef bekleniyor"
+  },
+  "content_goal_start_busy": {
+    "message": "Yeni bir hedef başlatmadan önce mevcut turu bitirin ve yazma alanını temizleyin."
+  },
   "content_goal_save": {
     "message": "Hedef olarak kaydet"
   },

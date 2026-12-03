@@ -467,6 +467,21 @@
   "content_goal_retrying__many": {
     "message": "Повтор Цели через $1 с"
   },
+  "content_goal_history_start": {
+    "message": "Автоматически продолжить по истории чата"
+  },
+  "content_goal_manual_start": {
+    "message": "Ждать конкретную цель"
+  },
+  "content_goal_save_history": {
+    "message": "Сохранить и продолжить по истории"
+  },
+  "content_goal_waiting_specific": {
+    "message": "ожидание конкретной цели"
+  },
+  "content_goal_start_busy": {
+    "message": "Завершите текущий ответ и очистите поле ввода перед запуском новой цели."
+  },
   "content_goal_save": {
     "message": "Сохранить как Цель"
   },

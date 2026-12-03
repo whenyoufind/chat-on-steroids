@@ -1283,8 +1283,8 @@ export async function setGoalSwitchNow(
   afterTurn?: boolean,
   /** Who changed it, for the log line an accepted change writes (#1882). */
   from?: string,
-  /** Browser Goal starts from a newly authored user turn, never a pre-existing answer. */
-  userStart: boolean | 'objective' = false
+  /** Explicit history start clears the manual receipt fence; omitted legacy writes preserve it. */
+  userStart: boolean | 'objective' | 'history' = false
 ): Promise<{ enabled: boolean; mode: GoalMode; startToken?: string }> {
   const startToken = userStart === 'objective' ? randomUUID() : undefined;
   if (!on && goalSwitchFor(conversationId).mode === which) {
@@ -1306,7 +1306,7 @@ export async function setGoalSwitchNow(
       const staged = new Map(goalSwitches);
       staged.set(targetConversationId, { enabled: next.enabled, mode: next.mode,
         afterTurn: afterTurn ?? before?.afterTurn ?? false, at: Date.now(),
-        ...(next.enabled && next.mode === 'goal' && (userStart || before?.userStartAfter)
+        ...(next.enabled && next.mode === 'goal' && userStart !== 'history' && (userStart || before?.userStartAfter)
           ? { userStartAfter: userStart ? Date.now() : before!.userStartAfter,
               ...(userStart ? (startToken ? { userStartToken: startToken } : {}) :
                 { userStartToken: before?.userStartToken, userStartQuestionId: before?.userStartQuestionId }) } : {}) });

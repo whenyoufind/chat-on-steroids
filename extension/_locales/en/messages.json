@@ -461,6 +461,21 @@
   "content_goal_retrying__one": {
     "message": "Retrying Goal in $1 second"
   },
+  "content_goal_history_start": {
+    "message": "Start automatically from chat history"
+  },
+  "content_goal_manual_start": {
+    "message": "Wait for a specific goal"
+  },
+  "content_goal_save_history": {
+    "message": "Save and start from history"
+  },
+  "content_goal_waiting_specific": {
+    "message": "waiting for a specific goal"
+  },
+  "content_goal_start_busy": {
+    "message": "Finish the current turn and clear the composer before starting a new goal."
+  },
   "content_goal_save": {
     "message": "Save as goal"
   },

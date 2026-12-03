@@ -458,6 +458,21 @@
   "content_goal_retrying": {
     "message": "将在 $1 秒后重试目标"
   },
+  "content_goal_history_start": {
+    "message": "从聊天记录自动开始"
+  },
+  "content_goal_manual_start": {
+    "message": "等待具体目标"
+  },
+  "content_goal_save_history": {
+    "message": "保存并从历史记录开始"
+  },
+  "content_goal_waiting_specific": {
+    "message": "正在等待具体目标"
+  },
+  "content_goal_start_busy": {
+    "message": "开始新目标前，请结束当前轮次并清空输入框。"
+  },
   "content_goal_save": {
     "message": "保存为目标"
   },

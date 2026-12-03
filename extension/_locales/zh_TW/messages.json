@@ -458,6 +458,21 @@
   "content_goal_retrying": {
     "message": "將在 $1 秒後重試目標"
   },
+  "content_goal_history_start": {
+    "message": "從聊天記錄自動開始"
+  },
+  "content_goal_manual_start": {
+    "message": "等待具體目標"
+  },
+  "content_goal_save_history": {
+    "message": "儲存並從歷史記錄開始"
+  },
+  "content_goal_waiting_specific": {
+    "message": "正在等待具體目標"
+  },
+  "content_goal_start_busy": {
+    "message": "開始新目標前，請結束目前的回合並清空輸入框。"
+  },
   "content_goal_save": {
     "message": "儲存為目標"
   },

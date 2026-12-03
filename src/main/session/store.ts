@@ -1352,6 +1352,16 @@ export function automaticCompactionAllowed(summary?: SessionSummary | null): boo
     !(selected?.conversationId === summary?.conversationId && isProModel(selected?.model, selected?.reasoningEffort));
 }
 
+/** Explicit Cancel is a refusal of the current native question, even with no mounted turn.
+ * The next genuinely recorded question or frontend releases it; manual compaction is independent. */
+export function autoCompactionCancellationHeld(summary?: SessionSummary | null): boolean {
+  const refusal = summary?.autoCompactionRefusal;
+  return !!summary && !!refusal && refusal.conversationId === summary.conversationId &&
+    Object.hasOwn(refusal, 'questionId') &&
+    (!summary.nativeQuestion || refusal.questionId === summary.nativeQuestion.messageId ||
+      (!!summary.activeTurnId && summary.activeTurnId === refusal.turnId));
+}
+
 export function autoCompactionReady(
   summary: SessionSummary | null | undefined,
   /**
@@ -1375,7 +1385,7 @@ export function autoCompactionReady(
    */
   working = false
 ): boolean {
-  if (!summary) return false;
+  if (!summary || autoCompactionCancellationHeld(summary)) return false;
   const refusal = summary.autoCompactionRefusal;
   // A turn that is running is judged as before: only the refused turn is blocked, and more
   // evidence from it cannot buy a second ticket behind the draft that just rejected the first.
@@ -1388,12 +1398,13 @@ export function autoCompactionReady(
 }
 
 /** Persist eligibility before retiring the ticket, so a restart cannot refile the refused turn. */
-export async function refuseAutomaticCompactionNow(id: string, conversationId: string, turnId: string | null): Promise<void> {
+export async function refuseAutomaticCompactionNow(id: string, conversationId: string, turnId: string | null, explicitCancel = false): Promise<void> {
   const entry = await ensureOpen(id);
   await enqueueSessionOperation(entry, 'automatic compaction refusal', async () => {
     if (entry.summary.conversationId !== conversationId ||
         (entry.summary.activeTurnId && entry.summary.activeTurnId !== turnId)) return;
-    const staged = { ...entry.summary, autoCompactionRefusal: { conversationId, turnId } };
+    const staged = { ...entry.summary, autoCompactionRefusal: { conversationId, turnId,
+      ...(explicitCancel ? { questionId: entry.summary.nativeQuestion?.messageId ?? null } : {}) } };
     await writeSummary(staged, entry.historySeq);
     entry.summary = staged;
     publishAttachmentSummary(staged);

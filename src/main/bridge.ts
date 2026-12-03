@@ -151,6 +151,7 @@ import { approvalAnswerFor, approvalCardWaiting, noteApprovalCard, parseApproval
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_REPAIR_DEFERRED_TEXT, APPROVAL_WAITING_TEXT } from '../shared/approval-wait.js';
 import {
   autoCompactionReady,
+  autoCompactionCancellationHeld,
   automaticCompactionAllowed,
   conversationWasSuperseded,
   findSessionByConversation,
@@ -175,7 +176,7 @@ import { inFlightMcpRequests, inFlightToolCalls, onRunningToolChange, runningToo
 import { automaticSendRefusal, chatsAtOnceStatus, noteChatLimit, restoreChatsAtOnce, setWorkingChatsSource } from './chats-at-once.js';
 import { nativeHandoffPrompt } from './session/handoff-prompt.js';
 import { DEFAULT_HANDOFF_PROMPT } from '../shared/handoff.js';
-import { briefShortfall, resumeBootstrapText } from './session/handoff.js';
+import { briefShortfall, handoffContinuationId, resumeBootstrapText } from './session/handoff.js';
 import { ownCoreHint,
   PRIME_ID,
   agentConversation,
@@ -508,7 +509,7 @@ interface Command {
   /** First durable handout in the dedicated worker window, never renewed by redemption. */
   openingAt?: number;
   /** Transient uncollected placement, owned by this command and removed on handout. */
-  placement?: { conversationId: string | null; background: boolean };
+  placement?: { conversationId: string | null; background: boolean; geckoResume?: true };
   /**
    * The one-shot that ends this command when its deadline passes. Memory only.
    *
@@ -3183,7 +3184,7 @@ function activateConversationGoalReply(id: string, active: boolean): Promise<boo
 
 /** Both UIs write the existing objective/switch/ticket authorities in the same order. */
 async function saveConversationObjective(id: string, text: string, named: 'goal' | 'loop' | null,
-  assertCurrent: () => Promise<void> = async () => undefined, from = 'the ChatGPT page', userStart = false) {
+  assertCurrent: () => Promise<void> = async () => undefined, from = 'the ChatGPT page', userStart: boolean | 'history' = false) {
   await assertCurrent();
   if (goalWorkerChat(id)) throw new Error('goal_worker_chat');
   if (text.trim() && await conversationWasSuperseded(id)) throw new Error('conversation_superseded');
@@ -3194,7 +3195,7 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
     const on = text.trim().length > 0;
     const which = on ? named : held.enabled ? held.mode : named;
     await assertCurrent();
-    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`, userStart && on && which === 'goal' ? 'objective' : false); }
+    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`, userStart && on && which === 'goal' ? (userStart === 'history' ? 'history' : 'objective') : false); }
     catch { throw new Error('goal_switch_not_durable'); }
   }
   await assertCurrent();
@@ -3202,7 +3203,7 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
   await assertCurrent();
   try {
     await activateConversationGoalReply(id,
-      !userStart && goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id)));
+      userStart !== true && goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id)));
     forgetGoalWatch(id);
   } catch { throw new Error('goal_ticket_not_durable'); }
   notifyBrowserActivity(id);
@@ -3312,7 +3313,9 @@ async function fileCompactionTicket(sessionId: string, id: string, automatic = f
   if (await controlledConversation(sessionId) !== id) throw new Error('conversation_changed');
   if (goalWorkerChat(id)) throw new Error('worker_compaction_disabled');
   if (isChatBlocked(id)) throw new Error('chat_blocked');
-  if (automatic && !automaticCompactionAllowed(await getSession(sessionId))) throw new Error('automatic_compaction_disabled');
+  const summary = automatic ? await getSession(sessionId) : null;
+  if (automatic && !automaticCompactionAllowed(summary)) throw new Error('automatic_compaction_disabled');
+  if (automatic && autoCompactionCancellationHeld(summary)) throw new Error('automatic_compaction_cancelled');
   const existing = continuationForSession(sessionId);
   const opened = existing ?? await openContinuationNow(sessionId, id, automatic);
   rememberToken(sessionId, opened.token);
@@ -3352,7 +3355,7 @@ export async function resumeFromSavedSummary(sessionId: string, handoffId: strin
 }
 export async function cancelSessionCompaction(sessionId: string): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
-  await cancelResumeNow(sessionId);
+  await cancelResumeNow(sessionId, undefined, 'cancelled', true);
   notifyBrowserActivity(id);
   changed();
   return sessionControlsFor(sessionId);
@@ -5336,6 +5339,23 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (typeof body['destinationMessageId'] === 'string') {
       const entry = continuationByToken(checkpointToken);
       if (!entry) {
+        // Terminal WAL rows expire, but the committed handoff provenance remains with
+        // the session. A matching old marker is a read-only acknowledgement, never a
+        // new claim, rebind, or activity grant.
+        const session = await findSessionByConversation(id, { requireUnique: true });
+        const handoffId = session?.conversationId === id ? session.lastCommittedResumeHandoffId : null;
+        const proof = handoffContinuationId(checkpointToken);
+        if (session && handoffId && proof) {
+          const handoff = await readHandoff(session.id, handoffId).catch(() => null);
+          const current = await getSession(session.id);
+          const source = handoff?.provenance?.sourceConversationId;
+          if (handoff?.version === 1 && handoff.sessionId === session.id &&
+              handoff.provenance?.continuationId === proof && source && source !== id &&
+              current?.conversationId === id && current.lastCommittedResumeHandoffId === handoffId &&
+              current.chatIds.includes(source)) {
+            return json(res, 200, { committed: true, conversationId: id, commandId: null }, origin);
+          }
+        }
         noticeMarkedReplacement(id, checkpointToken, 'unknown continuation');
         return json(res, 409, { error: 'no_such_continuation' }, origin);
       }
@@ -5422,7 +5442,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (body['cancel'] === true) {
       let cancelled = false;
       try {
-        cancelled = await cancelResumeNow(sessionId);
+        cancelled = await cancelResumeNow(sessionId, undefined, 'cancelled', true);
       } catch (err) {
         logWarn(`bridge: could not durably cancel Compact & Resume for ${sessionId} — ${err instanceof Error ? err.message : String(err)}`);
         return json(res, 503, { error: 'resume_cancel_not_durable', retryable: true, sessionId }, origin);
@@ -5430,7 +5450,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 200, { cancelled, sessionId, job: resumeJobFor(sessionId) }, origin);
     }
 
-    const autoAllowed = automaticCompactionAllowed(await getSession(sessionId));
+    const compactionSummary = await getSession(sessionId);
+    if (body['automatic'] === true && autoCompactionCancellationHeld(compactionSummary))
+      return json(res, 409, { error: 'automatic_compaction_cancelled', sessionId }, origin);
+    const autoAllowed = automaticCompactionAllowed(compactionSummary);
     if (!autoAllowed) {
       const pending = continuationForSession(sessionId);
       await cancelAutomaticResumesNow(sessionId);
@@ -5819,7 +5842,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const text = typeof body['text'] === 'string' ? body['text'] : '';
     const named = body['mode'] === 'goal' || body['mode'] === 'loop' ? body['mode'] : null;
-    try { return goalJson(res, 200, await saveConversationObjective(id, text, named, undefined, undefined, body['userStart'] === true && named === 'goal'), origin); }
+    try { return goalJson(res, 200, await saveConversationObjective(id, text, named, undefined, undefined, named === 'goal' && (body['historyStart'] === true ? 'history' : body['userStart'] === true)), origin); }
     catch (error) {
       const reason = error instanceof Error ? error.message : 'goal_objective_not_durable';
       const refused = ['goal_worker_chat', 'conversation_superseded', 'chat_blocked'].includes(reason);
@@ -5988,7 +6011,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         goal: scoped ? config.goal : applyGoalSwitch(config.goal, which, goal ?? loop)
       };
     });
-    const userStart = scoped && which === 'goal' && goal === true && body['userStart'] === true;
+    const userStart = scoped && which === 'goal' && goal === true &&
+      (body['historyStart'] === true ? 'history' as const : body['userStart'] === true);
     const chatSwitch = scoped
       ? await setGoalSwitchNow(settingsConversation as string, which as 'goal' | 'loop', (goal ?? loop) as boolean, undefined, 'the ChatGPT page', userStart)
       : null;
@@ -6023,7 +6047,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // On (including Goal <-> Loop) re-arms the latest stable final under the new mode.
           await activateConversationGoalReply(
             chatId,
-            !userStart && chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode))
+            userStart !== true && chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode))
           );
           forgetGoalWatch(chatId);
         } catch (err) {
@@ -8096,7 +8120,7 @@ export function cancelResume(sessionId: string): boolean {
  */
 export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: readonly ContinuationSendState[],
   /** Why the ticket ended, as the timeline's note says it. */
-  reason = 'cancelled'): Promise<boolean> {
+  reason = 'cancelled', explicitCancel = false): Promise<boolean> {
   const token = sessionTokens.get(sessionId);
   const entry = token ? continuationByToken(token) : continuationForSession(sessionId);
   const queued = commands.find((command) => command.spec.type === 'resume' && command.spec.sessionId === sessionId) ?? null;
@@ -8104,7 +8128,7 @@ export async function cancelResumeNow(sessionId: string, onlyWhileDestination?: 
   if (entry?.state === 'committing' || entry?.state === 'committed') return false;
   let aborted = false;
   if (entry && entry.state !== 'aborted') {
-    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination);
+    aborted = await abortContinuationNow(entry.token, reason, onlyWhileDestination, explicitCancel);
     // A guarded cancel that was refused leaves the ticket and its queued command as they are.
     if (onlyWhileDestination && !aborted) return false;
     const afterAbort = continuationByToken(entry.token);
@@ -8591,10 +8615,15 @@ function offerPlacement(command: Command): boolean {
   // Firefox suspends its wake socket between HTTP polls. A recently polling
   // selected companion can still place the next tab in its existing workspace.
   const worker = command.spec.type === 'worker' && (browserWakeConnected() || workspaceBrowserPolling());
-  const held = command.spec.type === 'resume' && home !== null && chatHolders(home).length > 0;
-  if (!worker && !held && (!home || home !== placementCollector)) return false;
-  command.placement = { conversationId: home, background: worker && (workspaceWorkerWindow() || getConfig().ui.backgroundChats === true) };
-  if (worker || (held && home !== placementCollector)) wakeBrowserWork();
+  const resume = command.spec.type === 'resume';
+  const held = resume && home !== null && chatHolders(home).length > 0;
+  // Headless Gecko maintenance owns the successor even if the source tab is gone.
+  // Never rely on the source content document surviving the capture response.
+  const geckoResume = resume && workspaceBrowserPolling();
+  if (!worker && !held && !geckoResume && (!home || home !== placementCollector)) return false;
+  command.placement = { conversationId: home, background: worker && (workspaceWorkerWindow() || getConfig().ui.backgroundChats === true),
+    ...(geckoResume ? { geckoResume: true as const } : {}) };
+  if (worker || geckoResume || (held && home !== placementCollector)) wakeBrowserWork();
   return true;
 }
 
@@ -8607,10 +8636,18 @@ function pendingBrowserPlacement(conversationId: string | null, browser: string 
   id: string; model: string | null; reasoningEffort: ReasoningEffort | null;
   background?: true; workerWindow?: true; active: boolean; homeConversationId: string | null; project: string | null;
 } | null {
-  const command = commands.find(entry => entry.owner === null && entry.placement && (takesWorkers || !workerCommand(entry.spec)) &&
-    (entry.placement.conversationId === conversationId || (conversationId === null && (entry.spec.type === 'worker' ||
-      (entry.spec.type === 'resume' && browser !== null && entry.placement.conversationId !== null &&
-        chatHolders(entry.placement.conversationId).includes(browser))))));
+  const command = commands.find(entry => {
+    if (entry.owner !== null || !entry.placement || (!takesWorkers && workerCommand(entry.spec))) return false;
+    const home = entry.placement.conversationId;
+    if (entry.placement.geckoResume) {
+      // Only the selected Gecko companion's maintenance response can consume this
+      // placement. The source document may navigate or die after /compact returns.
+      return conversationId === null && takesWorkers && browser !== null &&
+        workspaceBrowserPolling() && browser === externalExtension?.browserId;
+    }
+    return home === conversationId || (conversationId === null && (entry.spec.type === 'worker' ||
+      (entry.spec.type === 'resume' && browser !== null && home !== null && chatHolders(home).includes(browser))));
+  });
   if (!command?.placement) return null;
   const placement = command.placement;
   delete command.placement;
@@ -11556,11 +11593,24 @@ async function inspectOwedCompactions(now: number): Promise<boolean> {
       // for asking, the durable dispatch stamp for writing. The brief's landing has no stamp
       // of its own, and at a quarter-hour cadence the sweep's half-minute lag does not matter.
       const since = Math.max(compactionWatchFloor, phase === 'asking' ? entry.openedAt : phase === 'writing' ? (entry.askedAt ?? now) : now);
-      watch = { token: entry.token, phase, attempts: 0, nextAt: since + COMPACTION_PICKUPS[phase].every };
+      // An already saved, unclaimed brief needs no source reload after a restart.
+      const savedWorkspaceBrief = phase === 'opening' && entry.automatic && workspaceWorkerWindow() &&
+        entry.destinationSend.state === 'not-attempted' &&
+        !commands.some(command => command.spec.type === 'resume' && command.spec.token === entry.token);
+      watch = { token: entry.token, phase, attempts: 0, nextAt: since + (savedWorkspaceBrief ? 30_000 : COMPACTION_PICKUPS[phase].every) };
       compactionWatch.set(entry.from, watch);
     }
     const schedule = COMPACTION_PICKUPS[phase];
     if (now < watch.nextAt) continue;
+    // A provider hold is not a failed browser pickup. Keep the durable ticket and
+    // budget intact, and do not open yet another tab during a shared throttle.
+    if (entry.automatic) {
+      const pauseUntil = chatsAtOnceStatus(now).pauseUntil;
+      if (pauseUntil !== null && pauseUntil > now) {
+        watch.nextAt = pauseUntil;
+        continue;
+      }
+    }
     // The handoff request is sent when the source turn has finished. While that turn still works,
     // a pickup only reloads a busy page and spends the budget: on 2026-10-12 an automatic ticket
     // filed mid-turn spent all ten pickups on a generating page, wrote "Trying to reload chat to
@@ -12886,7 +12936,8 @@ function armPlacementFallback(command: Command): void {
     // A worker's placement the browser already took is that browser's own tab, opened and only slow:
     // a second one would run the task twice (a real worker took 62 s from opening to its first call, and
     // the redeem window is now 120 s). The command ends at its deadline if that tab never comes (#2300).
-    if (current.spec.type === 'worker' && current.placement === undefined) {
+    if ((current.spec.type === 'worker' && current.placement === undefined) ||
+        (current.spec.type === 'resume' && current.progress?.opened === 'browser')) {
       logInfo(
         `bridge: the browser collected ${specKey(current.spec)} and its page has not redeemed yet — ` +
           'waiting for it until the command deadline instead of opening a second tab'
@@ -12895,7 +12946,7 @@ function armPlacementFallback(command: Command): void {
     }
     // A live Gecko companion owns workspace placement even if its wake socket
     // sleeps. Do not scatter OS --new-window calls across the desktop while it polls.
-    if (current.spec.type === 'worker' && workspaceBrowserPolling()) return;
+    if ((current.spec.type === 'worker' || current.spec.type === 'resume') && workspaceBrowserPolling()) return;
     // Withdraw an offer nobody ever collected, so a late poll cannot open a second chat for a
     // command this app is about to open itself.
     delete current.placement;
@@ -12993,7 +13044,11 @@ function commandDeadlineDelay(command: Command, now = Date.now()): number {
   if (command.spec.type === 'resume' && continuationByToken(command.spec.token)?.automatic) {
     // One checkpoint, not a failure trigger. Expiry releases only this browser transport;
     // the auto-compaction ticket remains and the next 15-minute pickup may open it again.
-    const checkpoint = (command.claimedAt ?? command.createdAt) + COMPACTION_PICKUPS.opening.every;
+    const geckoUnredeemed = workspaceWorkerWindow() && command.claimedAt !== null && command.owner === null &&
+      (workspaceBrowserPolling() || command.placement?.geckoResume || command.progress?.opened === 'browser') &&
+      sendUnattempted(continuationByToken(command.spec.token)!.destinationSend);
+    const checkpoint = (command.claimedAt ?? command.createdAt) +
+      (geckoUnredeemed ? 2 * 60_000 : COMPACTION_PICKUPS.opening.every);
     // A page that stops at a step before typing anything is not about to finish. #882: one sat at
     // "choosing the model" for the whole window while the prime, mid-transfer, refused its
     // workers' calls; the next pickup's chat then finished in ten seconds. Its send was never
@@ -13345,6 +13400,17 @@ function drop(command: Command, why: string, options: { startTimedOut?: boolean 
       command.timer = null;
       commands = commands.filter(candidate => candidate !== command);
       logWarn(`bridge: released ${specKey(command.spec)} browser attempt without closing its ticket — ${why}`);
+      if (workspaceWorkerWindow() && entry.destinationSend.state === 'not-attempted' && command.owner === null &&
+          (workspaceBrowserPolling() || command.placement?.geckoResume || command.progress?.opened === 'browser')) {
+        let watch = compactionWatch.get(entry.from);
+        if (!watch || watch.token !== entry.token || watch.phase !== 'opening') {
+          watch = { token: entry.token, phase: 'opening', attempts: 0, nextAt: Date.now() + 30_000 };
+          compactionWatch.set(entry.from, watch);
+        }
+        if (!watch.slow && watch.attempts < COMPACTION_PICKUPS.opening.attempts) {
+          watch.nextAt = Math.min(watch.nextAt, Date.now() + 30_000);
+        }
+      }
       changed();
       return true;
     }).then(retired => {

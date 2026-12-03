@@ -5771,7 +5771,8 @@ const HANDLERS = {
       body: JSON.stringify({ conversationId, ...(typeof message.startReceipt === 'string'
         ? { startReceipt: message.startReceipt, startToken: message.startToken }
         : { text: String(message.text || ''), ...goalMode(message),
-          ...(message.userStart === true && message.mode === 'goal' ? { userStart: true } : {}) }) })
+          ...(message.mode === 'goal' ? (message.historyStart === true ? { historyStart: true } :
+            message.userStart === true ? { userStart: true } : {}) : {}) }) })
     });
     return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
   },
@@ -5830,7 +5831,8 @@ const HANDLERS = {
     // both. Pass through whichever one the sheet actually moved.
     if (typeof message.goal === 'boolean') {
       body.goal = message.goal;
-      if (message.goal === true && message.userStart === true) body.userStart = true;
+      if (message.goal === true && message.historyStart === true) body.historyStart = true;
+      else if (message.goal === true && message.userStart === true) body.userStart = true;
     }
     else if (typeof message.loop === 'boolean') body.loop = message.loop;
     // The conversation, whichever switch moved. Auto-compaction needs it so worker-role policy

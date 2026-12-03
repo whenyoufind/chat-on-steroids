@@ -458,6 +458,21 @@
   "content_goal_retrying": {
     "message": "$1초 후 Goal 다시 시도"
   },
+  "content_goal_history_start": {
+    "message": "채팅 기록에서 자동 시작"
+  },
+  "content_goal_manual_start": {
+    "message": "구체적인 목표 기다리기"
+  },
+  "content_goal_save_history": {
+    "message": "저장하고 기록에서 시작"
+  },
+  "content_goal_waiting_specific": {
+    "message": "구체적인 목표를 기다리는 중"
+  },
+  "content_goal_start_busy": {
+    "message": "새 목표를 시작하기 전에 현재 응답을 끝내고 입력란을 비워 주세요."
+  },
   "content_goal_save": {
     "message": "목표로 저장"
   },

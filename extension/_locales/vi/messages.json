@@ -458,6 +458,21 @@
   "content_goal_retrying": {
     "message": "Thử lại Goal sau $1 giây"
   },
+  "content_goal_history_start": {
+    "message": "Tự động bắt đầu từ lịch sử trò chuyện"
+  },
+  "content_goal_manual_start": {
+    "message": "Chờ mục tiêu cụ thể"
+  },
+  "content_goal_save_history": {
+    "message": "Lưu và bắt đầu từ lịch sử"
+  },
+  "content_goal_waiting_specific": {
+    "message": "đang chờ mục tiêu cụ thể"
+  },
+  "content_goal_start_busy": {
+    "message": "Hoàn tất lượt hiện tại và xóa nội dung ô soạn thảo trước khi bắt đầu mục tiêu mới."
+  },
   "content_goal_save": {
     "message": "Lưu làm Goal"
   },

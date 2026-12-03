@@ -461,6 +461,21 @@
   "content_goal_retrying__one": {
     "message": "Goal wird in $1 Sekunde erneut versucht"
   },
+  "content_goal_history_start": {
+    "message": "Automatisch aus dem Chatverlauf starten"
+  },
+  "content_goal_manual_start": {
+    "message": "Auf ein konkretes Ziel warten"
+  },
+  "content_goal_save_history": {
+    "message": "Speichern und aus dem Verlauf starten"
+  },
+  "content_goal_waiting_specific": {
+    "message": "wartet auf ein konkretes Ziel"
+  },
+  "content_goal_start_busy": {
+    "message": "Beenden Sie die aktuelle Antwort und leeren Sie das Eingabefeld, bevor Sie ein neues Ziel starten."
+  },
   "content_goal_save": {
     "message": "Als Goal speichern"
   },

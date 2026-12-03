@@ -464,6 +464,21 @@
   "content_goal_retrying__many": {
     "message": "A tentar o Goal novamente dentro de $1 de segundos"
   },
+  "content_goal_history_start": {
+    "message": "Iniciar automaticamente a partir do histórico da conversa"
+  },
+  "content_goal_manual_start": {
+    "message": "Aguardar um objetivo específico"
+  },
+  "content_goal_save_history": {
+    "message": "Guardar e iniciar a partir do histórico"
+  },
+  "content_goal_waiting_specific": {
+    "message": "a aguardar um objetivo específico"
+  },
+  "content_goal_start_busy": {
+    "message": "Termine o turno atual e limpe o campo de texto antes de iniciar um novo objetivo."
+  },
   "content_goal_save": {
     "message": "Guardar como objetivo"
   },

@@ -464,6 +464,21 @@
   "content_goal_retrying__many": {
     "message": "Reintentando Objetivo en $1 de segundos"
   },
+  "content_goal_history_start": {
+    "message": "Iniciar automáticamente desde el historial del chat"
+  },
+  "content_goal_manual_start": {
+    "message": "Esperar un objetivo específico"
+  },
+  "content_goal_save_history": {
+    "message": "Guardar e iniciar desde el historial"
+  },
+  "content_goal_waiting_specific": {
+    "message": "esperando un objetivo específico"
+  },
+  "content_goal_start_busy": {
+    "message": "Termina el turno actual y vacía el cuadro de texto antes de iniciar un nuevo objetivo."
+  },
   "content_goal_save": {
     "message": "Guardar como Objetivo"
   },

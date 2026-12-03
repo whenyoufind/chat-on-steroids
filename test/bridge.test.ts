@@ -629,6 +629,110 @@ describe('browser workspace', () => {
     }
   });
 
+  it('recovers a lost Gecko resume opening from the same brief without an OS duplicate', async () => {
+    vi.useFakeTimers();
+    const previous = process.env.COS_BROWSER_WORKSPACE;
+    process.env.COS_BROWSER_WORKSPACE = '1';
+    try {
+      await pair();
+      const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
+      await initBrowserWorkspace(dir);
+      await saveConfig({ ...suiteConfig, ui: { ...suiteConfig.ui, chatBrowser: 'firefox' } });
+      const headers = { browser: 'workspacefirefox123456', host: 'browser', engine: 'gecko' };
+      const status = () => request('POST', '/status', { ...headers, body: { openConversations: [] } });
+      await status();
+      const from = randomUUID();
+      const { sessionId, token } = await automaticCompactedSession(from, 'the preserved brief');
+      // An unrelated Chromium tab reports the source, but must not take Gecko work.
+      const other = { browser: 'unrelatedchromium123456', host: 'browser', engine: 'chromium' };
+      await request('POST', '/status', { ...other, body: { openConversations: [from] } });
+      const command = queueResume(sessionId, token)!;
+      await vi.waitFor(async () => expect((await readDurable<any>('bridge-commands'))?.commands?.some((row: any) => row.id === command.id && row.phase === 'leased')).toBe(true));
+      expect((await request('POST', '/status', { ...other, body: { openConversations: [from] } })).body.placement).toBeNull();
+      let placement: any;
+      await vi.waitFor(async () => {
+        placement ||= (await status()).body.placement;
+        expect(placement?.id).toBe(command.id);
+      });
+      expect(placement.homeConversationId).toBe(from);
+      expect(opened).toEqual([]);
+      expect((await request('GET', `/activity?conversationId=${from}`, headers)).body.placement).toBeNull();
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(opened).toEqual([]);
+      await vi.advanceTimersByTimeAsync(61_000);
+      await vi.waitFor(() => expect(pendingCommands().some(row => row.id === command.id)).toBe(false));
+      expect(continuationByToken(token)?.state).toBe('awaiting-chat');
+      expect(continuationByToken(token)?.destinationSend.state).toBe('not-attempted');
+      await status();
+      await vi.advanceTimersByTimeAsync(31_000);
+      await status();
+      await sweepStaleSwarm();
+      const next = pendingCommands().find(row => row.what.startsWith('resume:'));
+      expect(next?.id).toBeTruthy();
+      expect(next?.id).not.toBe(command.id);
+      expect(opened).toEqual([]);
+      expect((await request('POST', '/commands/redeem', { ...headers, body: { id: command.id, client: 'stale' } })).status).toBe(404);
+      const redeemed = await request('POST', '/commands/redeem', { ...headers, body: { id: next!.id, client: 'new-page' } });
+      expect(redeemed.status).toBe(200);
+      expect(JSON.stringify(redeemed.body)).toContain('the preserved brief');
+    } finally {
+      vi.useRealTimers();
+      if (previous === undefined) delete process.env.COS_BROWSER_WORKSPACE;
+      else process.env.COS_BROWSER_WORKSPACE = previous;
+      await saveConfig(suiteConfig);
+    }
+  });
+
+  it('picks up a saved Gecko brief without a command and respects the shared provider pause', async () => {
+    vi.useFakeTimers();
+    const previous = process.env.COS_BROWSER_WORKSPACE;
+    process.env.COS_BROWSER_WORKSPACE = '1';
+    const rate = await import('../src/main/chats-at-once.js');
+    try {
+      await pair();
+      const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
+      await initBrowserWorkspace(dir);
+      await saveConfig({ ...suiteConfig, ui: { ...suiteConfig.ui, chatBrowser: 'firefox' },
+        multiAgent: { ...suiteConfig.multiAgent, chatsAtOnce: 3 } });
+      const headers = { browser: 'workspacefirefox123456', host: 'browser', engine: 'gecko' };
+      const status = () => request('POST', '/status', { ...headers, body: { openConversations: [] } });
+      await status();
+      const { token } = await automaticCompactedSession(randomUUID(), 'already captured, no source reload');
+      const now = Date.now();
+      rate.noteChatLimit(randomUUID(), now + 90_000, now);
+      rate.noteChatLimit(randomUUID(), now + 90_000, now);
+      expect(rate.chatsAtOnceStatus().pauseUntil).toBe(now + 90_000);
+      await sweepStaleSwarm();
+      await vi.advanceTimersByTimeAsync(31_000);
+      await status();
+      await sweepStaleSwarm();
+      expect(pendingCommands()).toEqual([]);
+      expect(continuationByToken(token)?.state).toBe('awaiting-chat');
+      await vi.advanceTimersByTimeAsync(60_000);
+      await status();
+      await sweepStaleSwarm();
+      const command = pendingCommands().find(row => row.what.startsWith('resume:'));
+      expect(command?.id).toBeTruthy();
+      let placement: any;
+      await vi.waitFor(async () => {
+        placement ||= (await status()).body.placement;
+        expect(placement?.id).toBe(command?.id);
+      });
+      const redeemed = await request('POST', '/commands/redeem', { ...headers, body: { id: command!.id, client: 'new-page' } });
+      expect(redeemed.status).toBe(200);
+      expect(JSON.stringify(redeemed.body)).toContain('already captured, no source reload');
+      expect(opened).toEqual([]);
+    } finally {
+      rate.resetChatsAtOnceForTests();
+      await flushDurable();
+      await writeDurableNow('chats-at-once', null);
+      vi.useRealTimers();
+      if (previous === undefined) delete process.env.COS_BROWSER_WORKSPACE;
+      else process.env.COS_BROWSER_WORKSPACE = previous;
+      await saveConfig(suiteConfig);
+    }
+  });
+
   it('advances the dedicated Firefox queue when the first tab never redeems', async () => {
     vi.useFakeTimers();
     const previous = process.env.COS_BROWSER_WORKSPACE;
@@ -6584,6 +6688,45 @@ describe('delivering a bootstrap', () => {
     expect(
       getLog().filter((entry) => entry.message.includes(`marked replacement ${settled}`))
     ).toHaveLength(1);
+  });
+
+  it('acknowledges exact committed resume markers after terminal retention without rebinding', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      const from = randomUUID(), destination = randomUUID();
+      const { sessionId, token } = await compactedSession(from, 'remember the commit');
+      const command = queueResume(sessionId, token)!;
+      await redeem(command.id, 'tab-b');
+      expect((await beginContinuationDestinationSendNow(token))?.allowed).toBe(true);
+      expect(await dispatchContinuationDestinationSendNow(token)).toBe(true);
+      const marker = (id: string, markerToken = token) => request('POST', '/compact', {
+        body: { conversationId: id, token: markerToken, destinationMessageId: 'native-receipt' }
+      });
+      expect((await marker(destination)).body.committed).toBe(true);
+      await vi.advanceTimersByTimeAsync(20 * 60_000 + 1);
+      expect(continuationByToken(token)).toBeNull();
+      expect((await marker(destination)).body).toMatchObject({ committed: true, conversationId: destination, commandId: null });
+      expect((await marker(from)).status).toBe(409);
+      expect((await marker(destination, 'a'.repeat(32))).status).toBe(409);
+      expect((await getSession(sessionId))?.conversationId).toBe(destination);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('holds explicit automatic compaction cancellation until the next native question', async () => {
+    await pair();
+    const conversationId = randomUUID();
+    const { sessionId, token } = await automaticCompactedSession(conversationId, 'do not repeat');
+    const compact = (body: object) => request('POST', '/compact', { body: { conversationId, ...body } });
+    expect((await compact({ cancel: true })).body.cancelled).toBe(true);
+    expect(continuationByToken(token)?.state).toBe('aborted');
+    expect(sessionStoreModule.autoCompactionCancellationHeld(await getSession(sessionId))).toBe(true);
+    expect((await compact({ ticket: true, automatic: true })).body.error).toBe('automatic_compaction_cancelled');
+    await request('POST', '/events', { body: { conversationId, events: [
+      { kind: 'user_message', time: Date.now() + 1, text: 'a new question', messageId: 'new-native-question' }
+    ] } });
+    expect(sessionStoreModule.autoCompactionCancellationHeld(await getSession(sessionId))).toBe(false);
+    expect((await compact({ ticket: true, automatic: true })).status).toBe(202);
   });
 
   it('arms the resumed chat the moment the session moves onto it', async () => {
@@ -18403,6 +18546,38 @@ describe('the goal loop over the bridge', () => {
     await answer('next', 'automatic follow-up', Date.now() + 20);
     expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'next-turn')).toBe(true);
     expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).not.toBeNull();
+  });
+
+  it('switches an existing Goal explicitly between native prompt and history start', async () => {
+    await pair();
+    const chat = randomUUID();
+    const now = Date.now() - 1000;
+    await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time: now, text: 'existing task', messageId: 'old-question' },
+      { kind: 'turn_start', time: now + 1, turnId: 'old-turn' },
+      { kind: 'turn_end', time: now + 2, turnId: 'old-turn', outcome: 'completed' },
+      { kind: 'assistant_message', time: now + 3, turnId: 'old-turn', messageId: 'old-answer', text: 'Answer', final: true, state: 'final', goalEligible: true, activeNow: true }
+    ] } });
+    const goal = await import('../src/main/goal.js');
+    const session = await findSessionByConversation(chat);
+    const setting = (body: object) => request('POST', '/settings', { body: { conversationId: chat, goal: true, ...body } });
+    const objective = (body: object) => request('POST', '/goal/objective', { body: { conversationId: chat, ...body } });
+    expect((await setting({ userStart: true })).status).toBe(200);
+    const manual = await objective({ text: 'new objective', mode: 'goal', userStart: true });
+    expect(manual.body.startToken).toEqual(expect.any(String));
+    expect(goal.goalWaitingForUserStart(chat)).toBe(true);
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'old-turn')).toBe(false);
+    expect((await setting({ historyStart: true })).status).toBe(200);
+    expect(goal.goalArmedFor(chat)).toBe(true);
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'old-turn')).toBe(true);
+    expect((await objective({ startToken: manual.body.startToken, startReceipt: 'late-question' })).status).toBe(409);
+    expect((await setting({ userStart: true })).status).toBe(200);
+    expect(goal.goalArmedFor(chat)).toBe(false);
+    const auto = await objective({ text: 'automatic goal', mode: 'goal', historyStart: true });
+    expect(auto.status).toBe(200);
+    expect(auto.body.startToken).toBeUndefined();
+    expect(goal.goalArmedFor(chat)).toBe(true);
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'old-turn')).toBe(true);
   });
 
   it('arms the loop for one chat from its own goal, with the standing switch off', async () => {

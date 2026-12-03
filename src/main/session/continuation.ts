@@ -1721,7 +1721,7 @@ function noteAbandoned(entry: Continuation, reason: string): void {
 }
 
 /** Durable abort for user-visible cancellation paths. */
-export async function abortContinuationNow(token: string, reason: string, onlyWhileDestination?: readonly ContinuationSendState[]): Promise<boolean> {
+export async function abortContinuationNow(token: string, reason: string, onlyWhileDestination?: readonly ContinuationSendState[], explicitCancel = false): Promise<boolean> {
   return withCheckpointLock(token, async () => {
     const entry = byToken.get(token);
     if (!entry || entry.state === 'committing') return false;
@@ -1734,7 +1734,7 @@ export async function abortContinuationNow(token: string, reason: string, onlyWh
       // The dispatched handoff may already be a new turn. Refuse that current
       // source turn before retiring the ticket; later authored work can rearm it.
       if (source?.conversationId === entry.from) {
-        await refuseAutomaticCompactionNow(entry.sessionId, entry.from, source.activeTurnId ?? entry.sourceTurnId);
+        await refuseAutomaticCompactionNow(entry.sessionId, entry.from, source.activeTurnId ?? entry.sourceTurnId, explicitCancel);
       }
     }
     await transitionNow(entry, (current) => ({ ...current, state: 'aborted', error: reason }));

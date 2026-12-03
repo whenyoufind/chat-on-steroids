@@ -24645,6 +24645,36 @@ describe('the goal loop', () => {
     expect(live.document.querySelector('.clf-account-settings')).toBeNull();
   });
 
+  it('offers history start for an existing Goal and does not send its objective as a native prompt', async () => {
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      goal_objective: message => ({ ok: true, data: { objective: message.text, enabled: true, mode: 'goal' } }),
+      settings_set: () => ({ ok: true, data: { goal: { enabled: true, own: true, mode: 'goal', waitingForUserStart: false, hasKey: true } } })
+    });
+    const prior = assistantTurn(live.document, 'prior-turn', []);
+    prose(live.document, prior, 'prior-answer', 'An existing assistant answer');
+    await live.hook.pullActivity();
+    live.hook.observe();
+    await settle();
+    const sends = watchSend(live.document);
+    live.hook.injectControl(); live.hook.toggleMenu();
+    (live.document.querySelector('.clf-goal-history-start') as HTMLButtonElement).click();
+    await settle();
+    expect(live.sent.filter(message => message.type === 'settings_set')).toMatchObject([
+      { conversationId: CHAT, goal: true, historyStart: true }
+    ]);
+    (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
+    const box = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
+    box.value = 'Continue the previous task';
+    box.dispatchEvent(new live.window.Event('input', { bubbles: true }));
+    (live.document.querySelector('.clf-goal-save-history') as HTMLButtonElement).click();
+    await settle(800);
+    expect(live.sent.filter(message => message.type === 'goal_objective')).toMatchObject([
+      { conversationId: CHAT, text: 'Continue the previous task', mode: 'goal', historyStart: true }
+    ]);
+    expect(sends()).toBe(0);
+  });
+
   it('starts a specific Goal in an existing chat with the user text rather than a helper draft', async () => {
     live = await harness(`https://chatgpt.com/c/${CHAT}`, {
       ...goalReplies(),

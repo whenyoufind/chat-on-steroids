@@ -458,6 +458,21 @@
   "content_goal_retrying": {
     "message": "$1 秒後にゴールを再試行"
   },
+  "content_goal_history_start": {
+    "message": "チャット履歴から自動的に開始"
+  },
+  "content_goal_manual_start": {
+    "message": "具体的な目標を待つ"
+  },
+  "content_goal_save_history": {
+    "message": "保存して履歴から開始"
+  },
+  "content_goal_waiting_specific": {
+    "message": "具体的な目標を待機中"
+  },
+  "content_goal_start_busy": {
+    "message": "新しい目標を開始する前に、現在のターンを終了して入力欄を空にしてください。"
+  },
   "content_goal_save": {
     "message": "ゴールとして保存"
   },

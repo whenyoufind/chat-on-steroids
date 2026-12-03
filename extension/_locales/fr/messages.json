@@ -464,6 +464,21 @@
   "content_goal_retrying__many": {
     "message": "Nouvelle tentative de Goal dans $1 de secondes"
   },
+  "content_goal_history_start": {
+    "message": "Démarrer automatiquement depuis l’historique du chat"
+  },
+  "content_goal_manual_start": {
+    "message": "Attendre un objectif précis"
+  },
+  "content_goal_save_history": {
+    "message": "Enregistrer et démarrer depuis l’historique"
+  },
+  "content_goal_waiting_specific": {
+    "message": "en attente d’un objectif précis"
+  },
+  "content_goal_start_busy": {
+    "message": "Terminez le tour en cours et videz le champ de saisie avant de démarrer un nouvel objectif."
+  },
   "content_goal_save": {
     "message": "Enregistrer comme Goal"
   },

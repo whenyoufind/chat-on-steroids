@@ -8086,7 +8086,9 @@
                   : position === 'loop'
                     ? t('content_mode_note_loop', 'replies for ever')
                     : position === 'goal'
-                      ? t('content_mode_note_goal', 'replies until goal reached')
+                      ? goal?.waitingForUserStart
+                        ? t('content_goal_waiting_specific', 'waiting for a specific goal')
+                        : t('content_mode_note_goal', 'replies until goal reached')
                       : t('content_mode_note_off', 'no replies written here'),
             warn: (!hasKey && !goalUnknown) || fenced,
             disabled: fenced || goalUnknown
@@ -8636,7 +8638,7 @@
     const heading = document.createElement('details');
     heading.open = true;
     const summary = document.createElement('summary');
-    summary.textContent = 'Chat On Steroids · ' + t('content_settings_aria', 'Settings');
+    summary.textContent = t('content_settings_aria', 'Chat On Steroids settings');
     const frame = document.createElement('iframe');
     frame.title = 'Chat On Steroids settings';
     frame.src = chrome.runtime.getURL('workspace-permissions.html') + '?account=1';
@@ -8808,7 +8810,7 @@
    * the answer (or the next poll) is what moves the switch. A toggle that flips optimistically
    * and then flips back is how a user learns not to trust the control.
    */
-  async function setSetting(key, on) {
+  async function setSetting(key, on, historyStart = false) {
     if (menuBusy) return;
     if (
       key === 'autoCompact' &&
@@ -8817,6 +8819,8 @@
     ) {
       return;
     }
+    const targetEpoch = epoch;
+    const target = conversationId;
     menuBusy = true;
     renderMenu();
     try {
@@ -8824,11 +8828,21 @@
         type: 'settings_set',
         ...(conversationId ? { conversationId } : {}),
         [key]: on,
-        ...(key === 'goal' && on && conversationId ? { userStart: true } : {})
+        ...(key === 'goal' && on && conversationId ? (historyStart ? { historyStart: true } : { userStart: true }) : {})
       });
-      if (reply && reply.ok === true && reply.data) {
+      if (alive && epoch === targetEpoch && conversationId === target &&
+          CLF_DOM.conversationId() === target && reply && reply.ok === true && reply.data) {
         context = readContext(reply.data.context) || context;
-        if (reply.data.goal) goalConfig = { ...(goalConfig || {}), ...reply.data.goal };
+        if (reply.data.goal) {
+          goalConfig = { ...(goalConfig || {}), ...reply.data.goal };
+          if (key === 'goal' && on && conversationId) {
+            goalDraft = null;
+            goalOwedTurn = null;
+            goalTurnId = null;
+            goalTicketId = null;
+            goalConfig = { ...goalConfig, draft: null, pending: null };
+          }
+        }
       }
     } finally {
       menuBusy = false;
@@ -8924,7 +8938,7 @@
    * difference between a run that may decide it is finished and one that may not, and the
    * only place that decision is unambiguously present is the button that was pressed.
    */
-  async function saveObjective(text, mode) {
+  async function saveObjective(text, mode, historyStart = false) {
     if (objectiveBusy) return;
     const which = mode === 'loop' ? 'loop' : 'goal';
     const goal = String(text || '').trim();
@@ -8952,7 +8966,7 @@
         await openWithObjective(goal, which);
         return;
       }
-      const userStart = which === 'goal' && Boolean(goal);
+      const userStart = which === 'goal' && Boolean(goal) && !historyStart;
       if (userStart && (generating || CLF_DOM.generating() || goalBusy || nativeBusy || job?.busy ||
           desktopInputBusy || pendingTools > 0 || !CLF_DOM.composerVisible() || CLF_DOM.hasComposerAttachments() ||
           ((CLF_DOM.composerText() || '').trim() && (CLF_DOM.composerText() || '').trim() !== goal))) {
@@ -8962,7 +8976,7 @@
       const targetEpoch = epoch;
       const onTarget = () => alive && epoch === targetEpoch && conversationId === where.id && CLF_DOM.conversationId() === where.id;
       const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which,
-        ...(userStart ? { userStart: true } : {}) });
+        ...(userStart ? { userStart: true } : which === 'goal' && historyStart ? { historyStart: true } : {}) });
       if (!onTarget()) return;
       if (!reply || reply.ok !== true) {
         objectiveError = replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer');
@@ -9029,6 +9043,19 @@
           }
         }
         if (onTarget()) setGoalPhase('sending', 'Goal is waiting for its exact user Send receipt; no automatic continuation was authorized.');
+        return;
+      }
+      if (which === 'goal') {
+        // The daemon rearms the latest eligible final (or waits for the current turn).
+        // Do not invent a synthetic turn or send the objective in history-start mode.
+        goalDraft = null;
+        goalOwedTurn = null;
+        goalTurnId = null;
+        goalTicketId = null;
+        goalConfig = { ...goalConfig, draft: null, pending: null, waitingForUserStart: false };
+        setGoalPhase('');
+        closeMenu();
+        void pullActivity();
         return;
       }
       // Loop retains its explicit start-from-history behavior. A chat that is idle right now would otherwise sit on its new goal until ChatGPT
@@ -9434,6 +9461,30 @@
     note.textContent = mode.note;
     if (mode.warn) note.dataset.clfWarn = '1';
     box.append(note);
+    if (mode.value === 'goal' && !mode.disabled && composerChat().state === 'chat') {
+      const start = document.createElement('button');
+      start.type = 'button';
+      start.className = 'clf-goal-start-choice clf-goal-history-start';
+      start.textContent = t('content_goal_history_start', 'Start automatically from chat history');
+      start.disabled = menuBusy || objectiveBusy;
+      start.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (composerChat().state === 'chat') void setSetting('goal', true, true);
+      });
+      box.append(start);
+      const manual = document.createElement('button');
+      manual.type = 'button';
+      manual.className = 'clf-goal-start-choice clf-goal-manual-start';
+      manual.textContent = t('content_goal_manual_start', 'Wait for a specific goal');
+      manual.disabled = menuBusy || objectiveBusy;
+      manual.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (composerChat().state === 'chat') void setSetting('goal', true);
+      });
+      box.append(manual);
+    }
     return box;
   }
 
@@ -9559,18 +9610,33 @@
       event.stopPropagation();
       closeObjectiveEditor();
     });
+    const automatic = objective.mode === 'goal' && composerChat().state === 'chat' ? document.createElement('button') : null;
+    if (automatic) {
+      automatic.type = 'button';
+      automatic.className = 'clf-goal-save-history';
+      automatic.textContent = t('content_goal_save_history', 'Save and start from history');
+      automatic.disabled = save.disabled;
+      automatic.addEventListener('click', event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (composerChat().state === 'chat') void saveObjective(menuDraft, objective.mode, true);
+      });
+    }
     // Typing does not repaint the sheet — it would take the caret with it — so the one thing
     // in it that depends on what has been typed is kept in step by hand.
     input.addEventListener('input', () => {
       menuDraft = input.value;
       save.disabled = objectiveBusy || !menuDraft.trim() || objective.savable === false;
+      if (automatic) automatic.disabled = save.disabled;
     });
     // On the row rather than on Save, for the same reason as the link above: the button this
     // explains is disabled, and a disabled button is deaf to the pointer.
     if (objective.savable === false) {
       buttons.setAttribute('data-clf-tip', t('content_task_pick_mode_first', 'Pick Goal or Loop above first — Off writes nothing.'));
     }
-    buttons.append(save, cancel);
+    buttons.append(save);
+    if (automatic) buttons.append(automatic);
+    buttons.append(cancel);
     if (objective.text) {
       const clear = document.createElement('button');
       clear.type = 'button';
