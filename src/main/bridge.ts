@@ -105,6 +105,8 @@ import {
   goalPendingReplyFor,
   goalReplySourceTurn,
   goalSourceAfterUserStart,
+  confirmGoalUserStartNow,
+  goalWaitingForUserStart,
   consumeGoalReplyForInputNow,
   goalSwitchFor,
   goalViewFor, goalOutcomeFor,
@@ -3152,13 +3154,13 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
   if (goalWorkerChat(id)) throw new Error('goal_worker_chat');
   if (text.trim() && await conversationWasSuperseded(id)) throw new Error('conversation_superseded');
   if (text.trim() && isChatBlocked(id)) throw new Error('chat_blocked');
-  let chatSwitch: { enabled: boolean; mode: 'goal' | 'loop' } | null = null;
+  let chatSwitch: { enabled: boolean; mode: 'goal' | 'loop'; startToken?: string } | null = null;
   if (named) {
     const held = goalSwitchFor(id);
     const on = text.trim().length > 0;
     const which = on ? named : held.enabled ? held.mode : named;
     await assertCurrent();
-    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`, userStart && on && which === 'goal'); }
+    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`, userStart && on && which === 'goal' ? 'objective' : false); }
     catch { throw new Error('goal_switch_not_durable'); }
   }
   await assertCurrent();
@@ -3171,7 +3173,7 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
   } catch { throw new Error('goal_ticket_not_durable'); }
   notifyBrowserActivity(id);
   changed();
-  return { objective, ...(chatSwitch ? { enabled: chatSwitch.enabled, own: true, mode: chatSwitch.mode } : {}) };
+  return { objective, ...(chatSwitch ? { enabled: chatSwitch.enabled, own: true, mode: chatSwitch.mode, ...(chatSwitch.startToken ? { startToken: chatSwitch.startToken } : {}) } : {}) };
 }
 export async function setSessionObjective(sessionId: string, text: string, mode: 'goal' | 'loop'): Promise<SessionControlsView> {
   const id = await controlledConversation(sessionId);
@@ -4684,6 +4686,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       ...(slotWait ? { slotWait } : {}),
       enabled: !superseded && !finishOnly && goalEnabledFor(id),
       configuredEnabled: !superseded && goalEnabledFor(id),
+      waitingForUserStart: !superseded && !goalFencedChat(id) && goalWaitingForUserStart(id),
       afterTurn: loopAfterTurnFor(id),
       proLoopDelivery: goalEnabledFor(id) && getConfig().ui.finishTool === true && astraSession?.selectedModel?.conversationId === id &&
         supportsFinishAutomation(goalModeFor(id), astraSession.selectedModel.model, astraSession.selectedModel.reasoningEffort),
@@ -5754,6 +5757,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const id = conversationId(body['conversationId']);
     if (!id) return goalJson(res, 400, { error: 'bad_conversation_id' }, origin);
+    if (body['startReceipt'] !== undefined) {
+      if (goalFencedChat(id) || await conversationWasSuperseded(id)) return goalJson(res, 409, { error: 'goal_start_stale' }, origin);
+      const token = typeof body['startToken'] === 'string' ? body['startToken'] : '';
+      const messageId = typeof body['startReceipt'] === 'string' ? body['startReceipt'] : '';
+      try {
+        const confirmation = await confirmGoalUserStartNow(id, token, messageId);
+        if (!confirmation) return goalJson(res, 409, { error: 'goal_start_stale' }, origin);
+        // If a very fast final reached the recorder before its Send receipt, it is retained
+        // as a handled row. Only the matching new source may now be rearmed.
+        if (confirmation === 'new') await activateConversationGoalReply(id, goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent('goal'));
+        notifyBrowserActivity(id);
+        changed();
+        return goalJson(res, 200, { started: true }, origin);
+      } catch { return goalJson(res, 503, { error: 'goal_start_not_durable', retryable: true }, origin); }
+    }
     const text = typeof body['text'] === 'string' ? body['text'] : '';
     const named = body['mode'] === 'goal' || body['mode'] === 'loop' ? body['mode'] : null;
     try { return goalJson(res, 200, await saveConversationObjective(id, text, named, undefined, undefined, body['userStart'] === true && named === 'goal'), origin); }
@@ -5995,6 +6013,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // read as an inherited one until then.
           own: chatSwitch !== null,
           mode: chatSwitch ? chatSwitch.mode : next.goal.mode,
+          waitingForUserStart: !!settingsConversation && goalWaitingForUserStart(settingsConversation),
           ...goalProgressFor(chatSwitch ? chatSwitch.mode : next.goal.mode),
           hasKey: await goalKeyPresent(chatSwitch ? chatSwitch.mode : next.goal.mode)
         }

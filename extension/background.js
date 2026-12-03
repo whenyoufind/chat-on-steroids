@@ -4907,7 +4907,7 @@ const HANDLERS = {
     // The account iframe may change only the operational settings schema. Local folder grants
     // and revocation still require the top-level, extension-origin permissions document.
     if (embedded) {
-      if (!['list', 'settings'].includes(message.action)) return { ok: false, error: 'wrong_workspace_document' };
+      if (!['list', 'settings', 'open'].includes(message.action)) return { ok: false, error: 'wrong_workspace_document' };
       const tab = tabId(sender);
       if (tab === null) return { ok: false, error: 'wrong_workspace_document' };
       const current = async () => {
@@ -4915,7 +4915,16 @@ const HANDLERS = {
         return live?.url === accountUrl && !live.pendingUrl;
       };
       if (!await current()) return { ok: false, error: 'stale_document' };
-      const result = await callWorkspace(message.action, null, message.action === 'settings' ? { settings: message.settings } : {});
+      if (message.action === 'open') {
+        const tabs = await chrome.tabs.query({});
+        if (!await current()) return { ok: false, error: 'stale_document' };
+        const owner = tabs.find(item => item.id === tab);
+        const existing = tabs.find(item => item.url === url && item.windowId === owner?.windowId && !item.pendingUrl);
+        if (existing?.id !== undefined) await chrome.tabs.update(existing.id, { active: true });
+        else await chrome.tabs.create({ url, ...(Number.isInteger(owner?.windowId) ? { windowId: owner.windowId } : {}), active: true });
+        return { ok: true };
+      }
+      const result = await callWorkspace(message.action, null, message.action === 'settings' ? { settings: message.settings } : {}, current);
       if (!await current()) return { ok: false, error: 'stale_document' };
       // Do not deliver machine-local paths into an embedded settings surface.
       return result.ok && result.data ? { ...result, data: { ...result.data, roots: [] } } : result;
@@ -5722,8 +5731,10 @@ const HANDLERS = {
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const result = await call('/goal/objective', {
       method: 'POST',
-      body: JSON.stringify({ conversationId, text: String(message.text || ''), ...goalMode(message),
-        ...(message.userStart === true && message.mode === 'goal' ? { userStart: true } : {}) })
+      body: JSON.stringify({ conversationId, ...(typeof message.startReceipt === 'string'
+        ? { startReceipt: message.startReceipt, startToken: message.startToken }
+        : { text: String(message.text || ''), ...goalMode(message),
+          ...(message.userStart === true && message.mode === 'goal' ? { userStart: true } : {}) }) })
     });
     return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
   },

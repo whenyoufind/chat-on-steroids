@@ -196,6 +196,13 @@
   });
   ui.refresh.addEventListener('click', () => void run('list'));
   node('accountRefresh').addEventListener('click', () => void run('list'));
+  node('permissionsLink').addEventListener('click', async event => {
+    if (!account || !event.isTrusted) return;
+    try {
+      const result = await chrome.runtime.sendMessage({ type: 'workspace_permissions', action: 'open' });
+      if (!result?.ok) showStatus(t(result?.error || 'workspace_request_failed'));
+    } catch { showStatus(t('workspace_request_failed')); }
+  });
   void (async () => {
     await globalThis.CLF_I18N?.ready;
     if (globalThis.CLF_I18N?.language() === 'ru' || navigator.language.startsWith('ru')) {

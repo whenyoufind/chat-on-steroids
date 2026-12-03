@@ -1128,15 +1128,19 @@
       (acceptedIdentity || (receipt.inserted ? matchesSubmittedBootstrap : matchesSubmittedUser)(message, receipt.text));
   }
 
-  /** `edit`: a question resubmitted through ChatGPT's own editor (#365), not from the composer. */
-  function rememberUserSend(inserted = false, edit = null) {
-    if (!alive) return;
-    // Only the explicitly selected offline Goal backend changes the user prompt.
+  function appendGoalMarkerForUserSend() {
+    // Only the explicitly selected offline Goal backend changes the wire prompt.
     const composer = CLF_DOM.composer();
-    if (!edit && goalConfig?.backend === 'templates' && (goalConfig?.enabled === true || (!goalConfig?.own && !!goalConfig?.objective)) && goalConfig?.mode !== 'loop' && !desktopDecision) {
+    if (goalConfig?.backend === 'templates' && (goalConfig?.enabled === true || (!goalConfig?.own && !!goalConfig?.objective)) && goalConfig?.mode !== 'loop' && !desktopDecision) {
       const raw = composer?.innerText || CLF_DOM.composerText(composer);
       if (raw.trim() && !raw.includes(GOAL_MARKER_INSTRUCTION.trim())) CLF_DOM.insertPrompt(raw + GOAL_MARKER_INSTRUCTION, true);
     }
+  }
+
+  /** `edit`: a question resubmitted through ChatGPT's own editor (#365), not from the composer. */
+  function rememberUserSend(inserted = false, edit = null) {
+    if (!alive) return;
+    if (!edit) appendGoalMarkerForUserSend();
     // The receipt is compared with the rendered message, which readers take without an app
     // mention chip (#861); capture the same authored text, never the chip (#900).
     const text = sendText(edit ? edit.text : CLF_DOM.composerAuthoredText());
@@ -8984,22 +8988,46 @@
         goalOwedTurn = null;
         goalTurnId = null;
         goalTicketId = null;
-        goalConfig = { ...goalConfig, draft: null, pending: null };
+        goalConfig = { ...goalConfig, draft: null, pending: null, waitingForUserStart: true };
         closeMenu();
+        const startToken = reply.data?.startToken;
+        if (typeof startToken !== 'string') {
+          setGoalPhase('sending', 'Goal start receipt is unavailable; update the CoS daemon and companion together.');
+          return;
+        }
         const idle = () => onTarget() && !generating && !CLF_DOM.generating() && !goalBusy &&
           !nativeBusy && !job?.busy && !desktopInputBusy && pendingTools === 0 && !CLF_DOM.hasComposerAttachments();
         if (!idle() || !CLF_DOM.insertPrompt(stored, false)) {
           setGoalPhase('sending', t('content_goal_start_busy', 'Finish the current turn and clear the composer before starting a new goal.'));
           return;
         }
+        // Template transport instructions must be in the draft before its Send lease
+        // is captured, not appended during pre-click authorization.
+        appendGoalMarkerForUserSend();
         const prepared = CLF_DOM.captureComposerDraft(CLF_DOM.composerText() || '', onTarget);
         setGoalPhase('sending');
+        let acceptedQuestion = null;
         const sent = await sendSubmittedText(() => idle() && prepared.current(), true, current => {
           if (!current()) return false;
           rememberUserSend(true);
           return true;
-        }, null, matchesSubmittedUser, null, null, currentCoreMention(), null, false, onTarget);
-        if (onTarget()) setGoalPhase(sent ? '' : 'sending', sent ? '' : t('content_goal_send_failed', 'ChatGPT would not send the message'));
+        }, (message, route) => {
+          if (!onTarget() || route !== where.id || !message?.id) return false;
+          acceptedQuestion = message.id;
+          return true;
+        }, matchesSubmittedBootstrap, 30_000, null, currentCoreMention(),
+          clickedAt => sentRequestSince(clickedAt, targetEpoch), false, onTarget);
+        if (!onTarget()) return;
+        if (sent && acceptedQuestion) {
+          const receipt = await ask({ type: 'goal_objective', conversationId: where.id, startToken, startReceipt: acceptedQuestion });
+          if (onTarget() && receipt?.ok && receipt.data?.started === true) {
+            goalConfig = { ...goalConfig, waitingForUserStart: false };
+            setGoalPhase('');
+            void pullActivity();
+            return;
+          }
+        }
+        if (onTarget()) setGoalPhase('sending', 'Goal is waiting for its exact user Send receipt; no automatic continuation was authorized.');
         return;
       }
       // Loop retains its explicit start-from-history behavior. A chat that is idle right now would otherwise sit on its new goal until ChatGPT
@@ -11516,6 +11544,7 @@
         !(objectiveBusy && goalConfig?.mode !== 'loop') &&
         conversationId &&
         goalConfig &&
+        goalConfig.waitingForUserStart !== true &&
         // Either the standing switch, or this chat's own goal — unless this chat has moved its
         // own switch, in which case that switch is the whole answer and Off means off. The app
         // applies the same rule to the request itself (goalArmedFor), and reports no goal at

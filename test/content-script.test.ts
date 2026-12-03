@@ -24598,7 +24598,8 @@ describe('the goal loop', () => {
   it('starts a specific Goal in an existing chat with the user text rather than a helper draft', async () => {
     live = await harness(`https://chatgpt.com/c/${CHAT}`, {
       ...goalReplies(),
-      goal_objective: message => ({ ok: true, data: { objective: message.text, enabled: true, mode: 'goal' } })
+      goal_objective: message => ({ ok: true, data: message.startReceipt ? { started: true } :
+        { objective: message.text, enabled: true, mode: 'goal', startToken: 'fixture-token' } })
     });
     const prior = assistantTurn(live.document, 'prior-turn', []);
     prose(live.document, prior, 'prior-answer', 'An existing assistant answer');
@@ -24607,6 +24608,7 @@ describe('the goal loop', () => {
     await settle();
     const sends = watchSend(live.document);
     live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      userTurn(live!.document, 'specific-goal-question', 'Implement the new goal exactly', { sent: false });
       startGenerating(live!.document, { send: false });
     });
     live.hook.injectControl(); live.hook.toggleMenu();
@@ -24617,10 +24619,10 @@ describe('the goal loop', () => {
     (live.document.querySelector('.clf-menu-goal-save') as HTMLButtonElement).click();
     await settle(800);
     expect(live.sent.filter(message => message.type === 'goal_objective')).toMatchObject([
-      { conversationId: CHAT, text: 'Implement the new goal exactly', mode: 'goal', userStart: true }
+      { conversationId: CHAT, text: 'Implement the new goal exactly', mode: 'goal', userStart: true },
+      { conversationId: CHAT, startToken: 'fixture-token', startReceipt: 'm-specific-goal-question' }
     ]);
     expect(live.sent.filter(message => message.type === 'goal_draft')).toEqual([]);
-    expect(composerText(live.document)).toBe('Implement the new goal exactly');
     expect(sends()).toBe(1);
   });
 

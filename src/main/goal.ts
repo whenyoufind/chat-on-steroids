@@ -42,6 +42,7 @@
  * into somebody's conversation.
  */
 
+import { randomUUID } from 'node:crypto';
 import { requestBrowserDecision, authorizeBrowserHelperRetry } from './session/input.js';
 import { goalErrorKey, goalErrorMessage } from '../shared/goal-errors.js';
 import { userPromptText } from '../shared/user-prompt.js';
@@ -707,14 +708,15 @@ export async function acceptGoalReplyNow(input: {
     return latest?.replyId === input.replyId || (!!latest && latest.eventSeq > input.eventSeq);
   };
   if (superseded()) return;
+  const admissionControl = goalSwitches.get(input.conversationId);
+  const sourceAuthorized = await goalSourceAfterUserStart(input.sessionId, input.conversationId, input.silenceSourceTurnId ?? input.turnId);
   const active =
-    !input.handledOnly && !input.blocked &&
+    sourceAuthorized && !input.handledOnly && !input.blocked &&
     getConfig().sessions.record &&
     goalArmedFor(input.conversationId) &&
     await goalKeyPresent(goalSwitchFor(input.conversationId).mode) &&
     (goalSwitchFor(input.conversationId).mode !== 'loop' ||
       await automaticLoopHasMcpWork(input.sessionId, input.conversationId, input.silenceSourceTurnId ?? input.turnId));
-  if (!await goalSourceAfterUserStart(input.sessionId, input.conversationId, input.silenceSourceTurnId ?? input.turnId)) return;
   if (input.current && !input.current()) return;
   // The eligibility checks above are asynchronous: another acceptance of this chat may have landed
   // meanwhile, and an older one must not replace a newer reply (#2144). Read the ledger only now.
@@ -744,7 +746,7 @@ export async function acceptGoalReplyNow(input: {
     // stable assistant id. The later id strengthens that same row; it must not re-evaluate
     // policy or reopen a decision the page already acknowledged in the meantime.
     acceptedAt: provisionalUpgrade ? current!.acceptedAt : Date.now(),
-    state: provisionalUpgrade ? current!.state : active ? 'pending' : 'handled'
+    state: provisionalUpgrade ? current!.state : active && goalSwitches.get(input.conversationId) === admissionControl ? 'pending' : 'handled'
   });
   const written = snapshotGoalReplies();
   // Bounding the written revision may have retired rows; those, and only those, are this acceptance's to give back.
@@ -821,11 +823,18 @@ export async function automaticLoopHasMcpWork(sessionId: string, conversationId:
 export async function goalSourceAfterUserStart(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
   const control = goalSwitches.get(conversationId);
   if (!control?.userStartAfter || control.mode !== 'goal') return true;
+  if (!control.enabled || !control.userStartQuestionId) return false;
   const source = await goalReplySourceTurn(sessionId, turnId);
-  if (!source) return false;
-  const [start] = await readRecentEvents(sessionId, 1, { kinds: ['turn_start'],
-    acceptEvent: event => event.turnId === source && event.source === 'extension' && event.time >= control.userStartAfter! });
-  return Boolean(start && goalSwitches.get(conversationId) === control && control.enabled);
+  const session = await getSession(sessionId);
+  if (!source || session?.conversationId !== conversationId || goalSwitches.get(conversationId) !== control) return false;
+  const turns = session.timelineTurns;
+  const candidate = turns?.[source];
+  if (!candidate || !Object.hasOwn(turns!, source)) return false;
+  // The recorder's native question identity is stronger than a local timestamp: a regenerated
+  // or replayed old answer cannot become the first turn of a newly saved Goal.
+  const first = Object.values(turns!).filter(turn => turn.questionId === control.userStartQuestionId)
+    .sort((a, b) => a.origin - b.origin)[0];
+  return !!first && first.time >= control.userStartAfter && candidate.origin >= first.origin;
 }
 
 /** Older restored automatic debt has no exemption; URL/reply-id prefixes grant none. */
@@ -1122,7 +1131,7 @@ export interface GoalSwitchesSnapshot {
  * old conversation is retired: turning Goal off where it pops up writes `enabled: false` for
  * that chat alone, and no later app-wide change can revive it.
  */
-type GoalSwitchRow = { enabled: boolean; mode: GoalMode; afterTurn?: boolean; at: number; userStartAfter?: number; role?: 'decision'; sourceSessionId?: string;
+type GoalSwitchRow = { enabled: boolean; mode: GoalMode; afterTurn?: boolean; at: number; userStartAfter?: number; userStartToken?: string; userStartQuestionId?: string; role?: 'decision'; sourceSessionId?: string;
   context?: { count: number; hash: string; instructions: string } };
 const goalSwitches = new Map<string, GoalSwitchRow>();
 let goalSwitchWrites: Promise<unknown> = Promise.resolve();
@@ -1183,7 +1192,9 @@ export function restoreGoalSwitches(snapshot: GoalSwitchesSnapshot | null): void
     goalSwitches.set(raw.conversationId, { enabled: raw.role === 'decision' ? false : raw.enabled, mode: raw.mode, at,
       ...(raw.afterTurn === true && raw.role !== 'decision' ? { afterTurn: true } : {}),
       ...(raw.role !== 'decision' && raw.mode === 'goal' && Number.isSafeInteger(raw.userStartAfter) && raw.userStartAfter! > 0
-        ? { userStartAfter: raw.userStartAfter } : {}),
+        ? { userStartAfter: raw.userStartAfter,
+          ...(typeof raw.userStartToken === 'string' && /^[a-f0-9-]{36}$/.test(raw.userStartToken) ? { userStartToken: raw.userStartToken } : {}),
+          ...(typeof raw.userStartQuestionId === 'string' && /^[\w-]{1,200}$/.test(raw.userStartQuestionId) ? { userStartQuestionId: raw.userStartQuestionId } : {}) } : {}),
       ...(raw.role === 'decision' ? { role: 'decision' as const, sourceSessionId, context } : {}) });
   }
   boundGoalSwitches();
@@ -1205,7 +1216,7 @@ export function goalSwitchFor(conversationId: string): { enabled: boolean; mode:
 export function automaticFinishEnabled(conversationId: string): boolean {
   // Finish is another boundary of this chat's Goal/Loop, not a separate grant.
   // A legacy global finish action must never arm a chat whose effective mode is Off.
-  return goalSwitchFor(conversationId).enabled;
+  return goalSwitchFor(conversationId).enabled && goalArmedFor(conversationId);
 }
 
 /** Chat identity, not a user preference: helper transcripts must never become Goal sources. */
@@ -1246,7 +1257,13 @@ export function goalSwitchEnabledFor(conversationId: string): boolean {
  * not also require finding the app-wide setting. Kept beside the switch itself because the two
  * places that ask — the route and the ticket below — must never drift apart.
  */
+export function goalWaitingForUserStart(conversationId: string): boolean {
+  const row = goalSwitches.get(conversationId);
+  return Boolean(row?.enabled && row.mode === 'goal' && row.userStartAfter && !row.userStartQuestionId);
+}
+
 export function goalArmedFor(conversationId: string): boolean {
+  if (goalWaitingForUserStart(conversationId)) return false;
   const held = goalSwitchFor(conversationId);
   if (held.own) return held.enabled;
   return held.enabled || goalObjectiveFor(conversationId) !== '';
@@ -1267,12 +1284,13 @@ export async function setGoalSwitchNow(
   /** Who changed it, for the log line an accepted change writes (#1882). */
   from?: string,
   /** Browser Goal starts from a newly authored user turn, never a pre-existing answer. */
-  userStart = false
-): Promise<{ enabled: boolean; mode: GoalMode }> {
+  userStart: boolean | 'objective' = false
+): Promise<{ enabled: boolean; mode: GoalMode; startToken?: string }> {
+  const startToken = userStart === 'objective' ? randomUUID() : undefined;
   if (!on && goalSwitchFor(conversationId).mode === which) {
     invalidateGoalControlWrites(pendingGoalSwitches, [conversationId]);
   }
-  return saveGoalControl<{ enabled: boolean; mode: GoalMode }>(
+  return saveGoalControl<{ enabled: boolean; mode: GoalMode; startToken?: string }>(
     pendingGoalSwitches,
     conversationId,
     GOAL_SWITCHES_STATE,
@@ -1289,7 +1307,9 @@ export async function setGoalSwitchNow(
       staged.set(targetConversationId, { enabled: next.enabled, mode: next.mode,
         afterTurn: afterTurn ?? before?.afterTurn ?? false, at: Date.now(),
         ...(next.enabled && next.mode === 'goal' && (userStart || before?.userStartAfter)
-          ? { userStartAfter: userStart ? Date.now() : before!.userStartAfter } : {}) });
+          ? { userStartAfter: userStart ? Date.now() : before!.userStartAfter,
+              ...(userStart ? (startToken ? { userStartToken: startToken } : {}) :
+                { userStartToken: before?.userStartToken, userStartQuestionId: before?.userStartQuestionId }) } : {}) });
       boundGoalSwitches(staged);
       return {
         snapshot: goalSwitchesSnapshot(staged),
@@ -1308,10 +1328,29 @@ export async function setGoalSwitchNow(
           // Goal stopped here, or turned to Loop: a step review in progress is cancelled (#1832).
           if (!next.enabled || next.mode !== 'goal') void import('./goal-reviewer.js')
             .then(({ cancelStepReview }) => cancelStepReview(targetConversationId)).catch(() => undefined);
-          return { enabled: next.enabled, mode: next.mode };
+          return { enabled: next.enabled, mode: next.mode, ...(startToken ? { startToken } : {}) };
         }
       };
     });
+}
+
+/** Bind only the native Send receipt of the currently saved specific Goal. A stale tab,
+ * old token, ordinary user turn or a mere Stop/empty composer cannot release this fence. */
+export async function confirmGoalUserStartNow(conversationId: string, token: string, messageId: string): Promise<'new' | 'existing' | false> {
+  if (!/^[a-f0-9-]{36}$/.test(token) || !/^[\w-]{1,200}$/.test(messageId)) return false;
+  return saveGoalControl<'new' | 'existing' | false>(pendingGoalSwitches, conversationId, GOAL_SWITCHES_STATE, snapshotGoalSwitches, target => {
+    const row = goalSwitches.get(target);
+    if (target !== conversationId || !row?.enabled || row.mode !== 'goal' || !row.userStartAfter || row.userStartToken !== token)
+      return { result: false };
+    if (row.userStartQuestionId) return { result: row.userStartQuestionId === messageId ? 'existing' : false };
+    const staged = new Map(goalSwitches);
+    staged.set(target, { ...row, userStartQuestionId: messageId });
+    return { snapshot: goalSwitchesSnapshot(staged), publish: () => {
+      publishGoalSwitches(staged);
+      notifyGoalChange({ conversationId: target });
+      return 'new';
+    } };
+  });
 }
 
 /**

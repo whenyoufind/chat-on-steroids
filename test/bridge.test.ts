@@ -18235,32 +18235,48 @@ describe('the goal loop over the bridge', () => {
    * about one chat, at the moment it is made. So it arms the loop on its own: somebody who
    * has just written down the finish line should not then have to find a second switch.
    */
-  it('waits for a fresh turn after browser Goal activation instead of drafting from old history', async () => {
+  it('starts browser Goal only after the saved objective has a native Send receipt and continues newer turns', async () => {
     await pair();
     const chat = 'cafe0099-0000-4000-8000-000000000099';
     await saveConfig({ ...suiteConfig, goal: { ...suiteConfig.goal, enabled: false } });
-    const at = Date.now() - 1000;
-    await request('POST', '/events', { body: { conversationId: chat, events: [
-      { kind: 'user_message', time: at, text: 'old request', messageId: 'old-question' },
-      { kind: 'turn_start', time: at + 1, turnId: 'old-turn' },
-      { kind: 'turn_end', time: at + 2, turnId: 'old-turn', outcome: 'completed' },
-      { kind: 'assistant_message', time: at + 3, turnId: 'old-turn', messageId: 'old-answer', text: 'Old answer', final: true, state: 'final', goalEligible: true, activeNow: true }
+    const answer = async (label: string, text: string, at: number) => request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time: at, text, messageId: `${label}-question` },
+      { kind: 'turn_start', time: at + 1, turnId: `${label}-turn` },
+      { kind: 'turn_end', time: at + 2, turnId: `${label}-turn`, outcome: 'completed' },
+      { kind: 'assistant_message', time: at + 3, turnId: `${label}-turn`, messageId: `${label}-answer`, text: 'Answer', final: true, state: 'final', goalEligible: true, activeNow: true }
     ] } });
+    await answer('old', 'old request', Date.now() - 1000);
     expect((await request('POST', '/settings', { body: { conversationId: chat, goal: true, userStart: true } })).status).toBe(200);
-    expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).toBeNull();
-    expect((await request('POST', '/goal/draft', { body: { conversationId: chat, turnId: 'old-turn' } })).status).toBe(409);
-    expect((await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'new objective', mode: 'goal', userStart: true } })).status).toBe(200);
     const goal = await import('../src/main/goal.js');
     const session = await findSessionByConversation(chat);
+    await answer('unrelated', 'an ordinary question', Date.now() + 1);
+    expect(goal.goalArmedFor(chat)).toBe(false);
+    expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).toBeNull();
+    const saved = await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'new objective', mode: 'goal', userStart: true } });
+    expect(saved.status).toBe(200);
+    expect(saved.body.startToken).toEqual(expect.any(String));
+    const receipt = (id: string, token = saved.body.startToken) => request('POST', '/goal/objective', { body: { conversationId: chat, startToken: token, startReceipt: id } });
+    expect((await receipt('old-question', '00000000-0000-0000-0000-000000000000')).status).toBe(409);
+    expect((await request('POST', '/goal/draft', { body: { conversationId: chat, turnId: 'old-turn' } })).status).toBe(409);
     expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'old-turn')).toBe(false);
-    const now = Date.now() + 1;
-    await request('POST', '/events', { body: { conversationId: chat, events: [
-      { kind: 'user_message', time: now, text: 'new objective', messageId: 'new-question' },
-      { kind: 'turn_start', time: now + 1, turnId: 'new-turn' },
-      { kind: 'turn_end', time: now + 2, turnId: 'new-turn', outcome: 'completed' },
-      { kind: 'assistant_message', time: now + 3, turnId: 'new-turn', messageId: 'new-answer', text: 'New answer', final: true, state: 'final', goalEligible: true, activeNow: true }
-    ] } });
+    // Merely seeing a fresh lifecycle (even the same text) does not grant automation.
+    await answer('unproved', 'new objective', Date.now() + 1);
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'unproved-turn')).toBe(false);
+    expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).toBeNull();
+    expect((await receipt('new-question')).status).toBe(200);
+    await answer('new', 'new objective', Date.now() + 10);
     expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'new-turn')).toBe(true);
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'unproved-turn')).toBe(false);
+    expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).not.toBeNull();
+    const snapshot = goal.snapshotGoalSwitches();
+    goal.restoreGoalSwitches(snapshot);
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'new-turn')).toBe(true);
+    await goal.setGoalReplyActiveNow(chat, false);
+    expect((await receipt('new-question')).status).toBe(200);
+    expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).toBeNull();
+    expect((await receipt('different-question')).status).toBe(409);
+    await answer('next', 'automatic follow-up', Date.now() + 20);
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'next-turn')).toBe(true);
     expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).not.toBeNull();
   });
 
