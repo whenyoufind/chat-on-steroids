@@ -2892,11 +2892,11 @@ var CLF_DOM = (() => {
         // A new chat's shell can redraw its first exchange without the question before any read
         // of the page sees it (#942). ChatGPT's own Send request, the first one after this click,
         // still names that question exactly; the caller decides whether to take its id.
-        if (acceptUserReceipt && sentRequest && clickedAt !== null) {
+        if (sentRequest && clickedAt !== null) {
           const sent = safe(() => sentRequest(clickedAt), null);
-          if (sent && !priorUserIds.has(sent.id) && acceptUserReceipt({ id: sent.id, role: 'user', sentRequest: true }, currentConversation)) {
-            return true;
-          }
+          if (sent && !priorUserIds.has(sent.id) && (acceptUserReceipt
+            ? acceptUserReceipt({ id: sent.id, role: 'user', sentRequest: true }, currentConversation)
+            : sent.accepted === true && !!currentConversation && sent.conversationId === currentConversation)) return true;
         }
         // Receipt-owned delivery must settle on this exact native row. Composer clear
         // or Stop alone cannot hand off a receipt, and a later DOM read can lose it.

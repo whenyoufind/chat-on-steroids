@@ -530,6 +530,131 @@ describe('browser workspace', () => {
     }
   });
 
+  it('serializes dedicated Firefox starts, gives each its own opening budget, and advances after failure', async () => {
+    vi.useFakeTimers();
+    const previous = process.env.COS_BROWSER_WORKSPACE;
+    process.env.COS_BROWSER_WORKSPACE = '1';
+    try {
+      await pair();
+      const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
+      await initBrowserWorkspace(dir);
+      await saveConfig({ ...suiteConfig, ui: { ...suiteConfig.ui, chatBrowser: 'firefox' },
+        multiAgent: { ...suiteConfig.multiAgent, maxWorkers: 3 } });
+      setBrowserOpener(async (url) => { opened.push(url); });
+      spawn({ workers: [{ task: 'first' }, { task: 'second' }, { task: 'third' }], caller: { conversationId: PRIME_CHAT } });
+      const call = (path: string, body: object) => request('POST', path, { body, host: 'browser', engine: 'gecko' });
+      const ids = pendingCommands().map(command => command.id);
+      expect(ids).toHaveLength(3);
+      await waitForOpened(1);
+      await vi.advanceTimersByTimeAsync(80_000);
+      expect(opened).toHaveLength(1);
+      expect((await call('/commands/redeem', { id: ids[1], client: 'premature' })).status).toBe(503);
+      expect((await call('/commands/redeem', { id: ids[0], client: 'first-doc' })).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(opened).toHaveLength(1);
+      expect((await call('/commands/ack', { id: ids[0], client: 'first-doc', status: 'sent', agent: 'worker-1',
+        conversationId: 'cafe0491-0000-4000-8000-000000000491' })).status).toBe(200);
+      await waitForOpened(2);
+      const ledger = await readDurable<any>('bridge-commands');
+      expect(ledger.commands.find((row: any) => row.id === ids[1]).openingAt).toBeGreaterThan(ledger.commands.find((row: any) => row.id === ids[1]).createdAt);
+      await vi.advanceTimersByTimeAsync(100_000);
+      expect(opened).toHaveLength(2);
+      // Restart beyond the original invitation budget. Restoring the durable handout
+      // must neither reopen that tab nor give it a fresh full opening deadline.
+      await flushDurable();
+      resetBridgeForTests();
+      setBrowserOpener(async (url) => { opened.push(url); });
+      await restoreCommands();
+      expect(pendingCommands().map(command => command.id)).toEqual(ids.slice(1));
+      expect(opened).toHaveLength(2);
+      expect((await call('/commands/redeem', { id: ids[1], client: 'second-doc' })).status).toBe(200);
+      expect((await call('/commands/ack', { id: ids[1], client: 'second-doc', status: 'failed', agent: 'worker-2', error: 'fixture failure' })).status).toBe(200);
+      await waitForOpened(3);
+      expect((await call('/commands/redeem', { id: ids[2], client: 'third-doc' })).status).toBe(200);
+      expect((await call('/commands/ack', { id: ids[2], client: 'third-doc', status: 'sent', agent: 'worker-3',
+        conversationId: 'cafe0491-0000-4000-8000-000000000493' })).status).toBe(200);
+      expect(opened.map(url => new URL(url).searchParams.get('clf'))).toEqual(ids);
+      expect(swarmState().agents.filter(agent => agent.role === 'worker').map(agent => agent.state)).toEqual(['active', 'failed', 'active']);
+      expect(pendingCommands()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      if (previous === undefined) delete process.env.COS_BROWSER_WORKSPACE;
+      else process.env.COS_BROWSER_WORKSPACE = previous;
+      await saveConfig(suiteConfig);
+    }
+  });
+
+  it('hands off the next workspace worker on proven native activity, not the delayed page ACK', async () => {
+    await pair();
+    const previous = process.env.COS_BROWSER_WORKSPACE;
+    process.env.COS_BROWSER_WORKSPACE = '1';
+    try {
+      const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
+      await initBrowserWorkspace(dir);
+      await saveConfig({ ...suiteConfig, ui: { ...suiteConfig.ui, chatBrowser: 'firefox' } });
+      const browser = 'workspacefirefox123456';
+      const headers = { browser, host: 'browser', engine: 'gecko' };
+      const status = () => request('GET', '/status', headers);
+      const call = (path: string, body: object) => request('POST', path, { ...headers, body });
+      await status(); // Recent authenticated Gecko HTTP presence, no wake socket.
+      spawn({ workers: [{ task: 'first' }, { task: 'second' }], caller: { conversationId: PRIME_CHAT } });
+      const ids = pendingCommands().map(command => command.id);
+      await vi.waitFor(async () => expect((await status()).body.placement?.id).toBe(ids[0]));
+      expect(opened).toEqual([]); // The companion, not a second OS window, owns placement.
+      const conversationId = 'cafe0491-0000-4000-8000-000000000495';
+      const client = 'first-document';
+      const redeem = await call('/commands/redeem', { id: ids[0], client });
+      expect(redeem.status).toBe(200);
+      await call('/commands/step', { id: ids[0], client, step: 'sending' });
+      expect((await status()).body.placement).toBeNull();
+      const correlate = (id: string, requestId: string) => call('/correlations', {
+        conversationId, agent: 'worker-1', agentCommandId: id,
+        calls: [{ requestId, messageId: null, tool: 'exec_command', order: 0, answered: false }]
+      });
+      expect((await correlate('wrong-command', 'f0f00001-1111-4111-8111-111111111111')).status).toBe(200);
+      expect((await status()).body.placement).toBeNull();
+      expect((await correlate(ids[0]!, 'f0f00002-1111-4111-8111-111111111111')).status).toBe(200);
+      await vi.waitFor(async () => expect((await status()).body.placement?.id).toBe(ids[1]));
+      expect(swarmState().agents.find(agent => agent.id === 'worker-1')).toMatchObject({ state: 'active', conversationId });
+      expect((await status()).body.commandIds).not.toContain(ids[0]);
+      expect((await readDurable<any>('bridge-commands')).receipts).toContainEqual(expect.objectContaining({ id: ids[0], client, conversationId, committed: true }));
+      expect((await call('/commands/redeem', { id: ids[0], client })).status).toBe(404);
+      expect((await call('/commands/ack', { id: ids[0], client, conversationId, status: 'sent' })).body).toMatchObject({ committed: true });
+      expect((await call('/commands/ack', { id: ids[0], client: 'other', conversationId, status: 'sent' })).status).toBe(409);
+      expect(opened).toEqual([]);
+    } finally {
+      if (previous === undefined) delete process.env.COS_BROWSER_WORKSPACE;
+      else process.env.COS_BROWSER_WORKSPACE = previous;
+      await saveConfig(suiteConfig);
+    }
+  });
+
+  it('advances the dedicated Firefox queue when the first tab never redeems', async () => {
+    vi.useFakeTimers();
+    const previous = process.env.COS_BROWSER_WORKSPACE;
+    process.env.COS_BROWSER_WORKSPACE = '1';
+    try {
+      await pair();
+      const { initBrowserWorkspace } = await import('../src/main/browser-workspace.js');
+      await initBrowserWorkspace(dir);
+      await saveConfig({ ...suiteConfig, ui: { ...suiteConfig.ui, chatBrowser: 'firefox' } });
+      spawn({ workers: [{ task: 'stalled' }, { task: 'next' }], caller: { conversationId: PRIME_CHAT } });
+      await waitForOpened(1);
+      const ids = pendingCommands().map(command => command.id);
+      await vi.advanceTimersByTimeAsync(WORKER_REDEEM_MS + 1_000);
+      await waitForOpened(2);
+      expect(swarmState().agents.find(agent => agent.id === 'worker-1')?.state).toBe('failed');
+      expect((await request('POST', '/commands/redeem', { body: { id: ids[0], client: 'late' }, host: 'browser', engine: 'gecko' })).status).toBe(404);
+      expect((await request('POST', '/commands/redeem', { body: { id: ids[1], client: 'next' }, host: 'browser', engine: 'gecko' })).status).toBe(200);
+      expect(opened.map(url => new URL(url).searchParams.get('clf'))).toEqual(ids);
+    } finally {
+      vi.useRealTimers();
+      if (previous === undefined) delete process.env.COS_BROWSER_WORKSPACE;
+      else process.env.COS_BROWSER_WORKSPACE = previous;
+      await saveConfig(suiteConfig);
+    }
+  });
+
   it('opens a worker in a separate Firefox window and refuses to redeem its marker in Chromium', async () => {
     await pair();
     const previous = process.env.COS_BROWSER_WORKSPACE;

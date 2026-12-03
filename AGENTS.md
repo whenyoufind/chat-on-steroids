@@ -342,15 +342,22 @@ companion bearer token. Only the exact registered document may queue its own nat
 other workspace actions require the extension-owned frame. Keep the key and private queue data
 out of the web page and diagnostics. Workflow drafting uses the app's selected planner backend
 and the existing checkpoint delivery contract.
-The companion gear also opens a private extension window for approved folders. Listing, granting
-and revoking permissions require both bridge credentials and do not depend on a conversation.
-Folder changes use the same canonical paths, overlap checks and config as the desktop Folders card.
+The companion gear opens ChatGPT account settings with an extension-origin panel. Operational agent/worker settings are edited there. Folder grants and revocations stay in a separate top-level extension-origin tab; both bridge credentials are required, and the operations do not depend on a conversation. Folder changes use the same canonical paths, overlap checks and config as the desktop Folders card.
 
-With the browser workspace and Firefox selected, fresh workers and revivals use a separate
-window in the signed-in Firefox profile. An available Gecko companion owns the window and its
-tabs; a cold launch asks Firefox for a new window. The same browser profile keeps its login, and
+With the browser workspace and Firefox selected, new CoS chats, workers and revivals share one
+workspace window in the signed-in Firefox profile. Preserve its identity through unbound SPA
+routes; an authenticated recent Gecko companion owns placement even when its wake socket sleeps.
+Only a cold launch asks Firefox for a new window. The same browser profile keeps its login, and
 Firefox selection on Linux also recognizes LibreWolf. Worker handouts and redeems require that
-Gecko companion, while planner helpers and Compact & Resume keep their own routing.
+Gecko companion, while planner helpers and Compact & Resume keep their own routing. Fresh worker
+openings in that window are serialized only until the initial Send is proven: exact native assistant
+stream acceptance for the clicked user message, verified live request correlation, or the ordinary
+exact user-row ACK. Commit broker binding before the command receipt; late ACKs replay that receipt.
+An outbound request or navigation alone never grants worker startup success. A queued invitation has a 15-minute bound; only its first durable opening handout
+starts the independent 120-second redeem / 210-second bootstrap budget. Restart preserves that
+handout; failure or expiry advances the queue without a second Send. Ordinary non-workspace
+worker delivery remains independent. A background-off status must not revoke a live command's
+Gecko render lease.
 
 The standalone Linux Node daemon is built with `npm run headless:build` and starts through
 `out/headless/main.cjs serve`. It shares Core, the browser bridge and durable broker code,
@@ -537,11 +544,13 @@ Unlike a new worker, a wake whose model the picker cannot confirm is still typed
 step `model-unconfirmed` and the bridge logs which model it could not confirm. A Compact & Resume does the
 same (2026-11-01: an abandoned resume stopped its chat for good); its new chat then tries the model once more
 (`publishBootstrapSelection`).
-A bootstrap's model choice that ChatGPT takes back as the picker closes (receipt `failure=changed`,
-`failedPhase=close`, #2085) is tried once more, like an announcement over the picker: at most two attempts
-(receipt `attempt` 1 and 2), only for that outcome, and the picker read after the second close is still the only
-proof. Only a readable picker showing a different choice than the one selected counts: an unreadable, unavailable,
-mid-selection or unclosed picker, and a native reasoning control that disagrees with a picker that held, are not retried. Input sends keep one attempt.
+A bootstrap's proven model drift on opening or closing the picker (receipt `failure=changed`,
+`failedPhase=open` or `close`, `closed=true`) is tried once more, like an announcement over the picker:
+at most two attempts (receipt `attempt` 1 and 2), before any text is inserted, under the same route/command fence.
+Opening drift must have no selected pair and different readable before/after pairs; closing drift must have different
+selected/after pairs (#2085). An unreadable, unavailable, mid-selection or unclosed picker, and a native reasoning
+control that disagrees with a picker that held, do not qualify. Only the picker proof after a successful selection
+permits new worker Send. Input sends keep one attempt; an ambiguous Send is never replayed.
 An effort-only request (no model) keeps ChatGPT's current model: `selectModelSettings` rounds the
 effort within that model only and never moves to another model offering the effort; with the current
 model unreadable it confirms nothing.

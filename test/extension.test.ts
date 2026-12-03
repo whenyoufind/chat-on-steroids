@@ -3962,6 +3962,60 @@ describe('extension command delivery', () => {
     expect(session.data.geckoOpeningWindow).toBeUndefined();
   });
 
+  it('keeps the dedicated Gecko worker rendering lease through background-off status passes', async () => {
+    const window = { id: 7, type: 'normal', state: 'normal', focused: false };
+    const tabs = ['cmd-a', 'cmd-b', 'cmd-c'].map((id, i) => ({
+      id: 71 + i, windowId: 7, url: `https://chatgpt.com/?clf=${id}#clf=${id}`, active: i === 0
+    }));
+    const ids = ['cmd-a', 'cmd-b', 'cmd-c'];
+    const session = new FakeStorageArea({ chatBackgroundWindow: 7, discardProtectedTabs: Object.fromEntries(tabs.map((tab, i) => [String(tab.id), {
+      commandId: ids[i], at: Date.now(), conversationId: null, url: tab.url
+    }])) });
+    const redeemed: string[] = [];
+    let publishStatus = false;
+    const worker = loadWorker({ gecko: true, local: new FakeStorageArea({ ...paired, workerWindowMode: true }), session,
+      tabsGet: async id => ({ ...tabs.find(tab => tab.id === id)! }),
+      tabsQuery: async () => tabs.map(tab => ({ ...tab })),
+      windowsGet: async () => ({ ...window }),
+      fetch: async (input, init) => {
+        const path = new URL(input).pathname;
+        if (path === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (path === '/status' && publishStatus) return response(200, {
+          background: false, workerWindowMode: true, workerWindow: true, workerCommandIds: ids,
+          commandIds: ids, inputOpeningIds: [], inputs: []
+        });
+        if (path === '/commands/redeem') {
+          const { id } = JSON.parse(String(init?.body)); redeemed.push(id);
+          return response(200, { command: { id, type: 'worker', text: 'task' } });
+        }
+        if (path === '/commands/ack') return response(200, { ok: true, committed: true });
+        return response(404, {});
+      }
+    });
+    worker.tabsUpdate.mockImplementation(async (id, properties) => {
+      if (properties.active) for (const tab of tabs) tab.active = tab.id === id;
+      return { id, ...properties };
+    });
+    worker.windowsUpdate.mockImplementation(async (_id, properties) => Object.assign(window, properties));
+    const redeem = (i: number) => worker.send({ type: 'redeem', id: ids[i], client: `page-${71+i}` }, 71+i);
+    expect(await redeem(0)).toMatchObject({ ok: true, command: { id: ids[0] } });
+    publishStatus = true;
+    for (let i = 0; i < 3; i++) {
+      await worker.fireAlarm();
+      expect(session.data.geckoOpeningWindow).toMatchObject({ id: ids[0], tab: 71, prepared: true });
+      expect(await redeem(1)).toMatchObject({ ok: false, error: 'rendering_busy' });
+      expect(await redeem(2)).toMatchObject({ ok: false, error: 'rendering_busy' });
+    }
+    expect(redeemed).toEqual([ids[0]]);
+    expect(tabs[0]!.active).toBe(true);
+    for (let i = 0; i < 3; i++) {
+      if (i) expect(await redeem(i)).toMatchObject({ ok: true, command: { id: ids[i] } });
+      await worker.send({ type: 'ack', id: ids[i], client: `page-${71+i}`, status: 'failed' }, 71+i);
+    }
+    expect(redeemed).toEqual(ids);
+    expect(session.data.geckoOpeningWindow).toBeUndefined();
+  });
+
   it('redeems only the command id the page was opened for', async () => {
     const local = new FakeStorageArea(paired);
     const session = new FakeStorageArea();

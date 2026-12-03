@@ -295,6 +295,26 @@ it('Headless separates workers from a mixed cached window without moving the pri
   expect(app.windowCreate).toHaveBeenCalledTimes(1);
 });
 
+it('Headless keeps one designated workspace through unmarked navigation, ordinary new chats and sibling workers', async () => {
+  const app = groupHarness({ gecko: true, placement: 'window', windows: [{ id: 1, focused: true }],
+    tabs: [{ id: 1, windowId: 1, url: 'https://example.com/', active: true }] });
+  await app.rememberBackgroundPlacement('window', true);
+  const first = await app.createChatTab('https://chatgpt.com/?clf=first', true, false, true, true);
+  const owner = first.windowId;
+  app.tabs.get(first.id)!.url = 'https://chatgpt.com/'; // SPA cleaned its marker; no route proof yet.
+  const policy = { workerWindowMode: true, workerWindow: true, background: false,
+    workerConversations: [], workerCommandIds: ['first', 'second'], workspaceConversations: [], commandIds: ['first', 'second'] };
+  await app.reconcileBackgroundWindow(policy);
+  const ordinary = await app.createChatTab('https://chatgpt.com/?cos-input=ordinary', false, false, true, true);
+  app.tabs.get(ordinary.id)!.url = 'https://chatgpt.com/c/ordinary';
+  const sibling = await app.createChatTab('https://chatgpt.com/?clf=second', true, false, true, true);
+  await app.reconcileBackgroundWindow({ ...policy, workspaceConversations: ['ordinary'] });
+  expect([ordinary.windowId, sibling.windowId, app.session.chatBackgroundWindow]).toEqual([owner, owner, owner]);
+  expect(app.windowCreate).toHaveBeenCalledTimes(1);
+  expect(app.windowCreate).toHaveBeenCalledWith(expect.objectContaining({ focused: false }));
+  expect(app.tabs.get(1)!.windowId).toBe(1);
+});
+
 it('Headless never moves a prime carrying a command-looking query or a worker tab now on New Chat', async () => {
   const app = groupHarness({ placement: 'window', windows: [{ id: 1 }, { id: 2 }],
     tabs: [{ id: 1, windowId: 1, url: 'https://chatgpt.com/c/prime?clf=worker-command' },

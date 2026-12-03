@@ -935,6 +935,7 @@
    */
   const SENT_REQUEST_MS = 10_000;
   const sentRequests = [];
+  const acceptedNativeSends = new Map();
   // A Send started in this document's earlier epoch keeps its request when the first route of
   // the chat it opened advances the epoch (submittedSendLifetime holds that send through it).
   /** Read only the presence of a session, never retain or publish its credentials. */
@@ -12991,10 +12992,12 @@
     if (!(CLF_DOM.composerVisible() && CLF_DOM.composerWritable())) await closeAnnouncements(stillOnTarget);
     // A worker's hidden tab can take longer than 12 s to show the box on a busy machine; it has the
     // rest of its own budget, less what model, insert and Send need (#1086). A resume or wake keeps 12 s.
-    let readyComposer = await waitForComposer(boot.type === 'worker' ? commandWaitMs(12_000, 20_000) : 12_000, () => true,
+    let readyComposer = await waitForComposer(boot.type === 'worker' ? commandWaitMs(12_000, 20_000) : 12_000, stillOnTarget,
       boot.type === 'worker' ? () => commandExpiresAt === null ? null : commandExpiresAt - 20_000 : null);
+    if (await failIfRetargeted()) return;
     // One that opened after the page loaded gets the same treatment, once.
     if (!readyComposer && (await closeAnnouncements(stillOnTarget)).length) readyComposer = await waitForComposer(5_000, stillOnTarget);
+    if (await failIfRetargeted()) return;
     // `transient`: this page redeemed the command, loaded the chat and typed nothing, so a wake
     // may be tried again without counting against the chat (#1086).
     if (!readyComposer) return void (await fail(t(
@@ -13013,18 +13016,19 @@
       });
     };
     // Confirmed is what the picker proved; only that is ever reported as the chat's model.
-    // A choice ChatGPT takes back as the picker closes (`changed` at `close`, #2085) earns the same one
-    // more try; the picker read after that close is still the only proof, and a third never follows.
-    // Only a readable picker that shows a different choice than the one selected counts: an unreadable
-    // close read or a native reasoning control that disagrees with a picker that held leave `after`
-    // equal to `selected`, and a second attempt could pass on the picker alone.
-    const tookBack = () => {
-      const { failure, failedPhase, selected, after } = modelDiagnostic ?? {};
-      return failure === 'changed' && failedPhase === 'close' && !!selected && !!after &&
-        (selected.model !== after.model || selected.effort !== after.effort);
+    // A closed picker with a proven native choice change earns one more try before
+    // insertion. This includes a change on opening (the Headless 1-of-3 worker
+    // failure), not just ChatGPT taking back a confirmed selection on close (#2085).
+    // No unreadable pair, unclosed menu, unrelated failure or lost route can qualify.
+    // Never replay Send: these are pre-insertion attempts on the same command.
+    const pickerDrift = () => {
+      const { failure, failedPhase, before, selected, after, closed } = modelDiagnostic ?? {};
+      const prior = failedPhase === 'close' ? selected : failedPhase === 'open' && !selected ? before : null;
+      return failure === 'changed' && closed === true && !!prior && !!after &&
+        (prior.model !== after.model || prior.effort !== after.effort);
     };
     const modelConfirmed = !!(boot.model || boot.reasoningEffort) && (await chooseModel() ||
-      ((tookBack() || (await closeAnnouncements(stillOnTarget)).length > 0) && stillOnTarget() && await chooseModel()));
+      (stillOnTarget() && (pickerDrift() || (await closeAnnouncements(stillOnTarget)).length > 0) && stillOnTarget() && await chooseModel()));
     let mayGoOn = !(boot.model || boot.reasoningEffort) || modelConfirmed;
     // A wake or a Compact & Resume goes out on ChatGPT's current model rather than not at all: a worker
     // that never wakes stops its whole run (#1952), and an abandoned resume stops its chat for good
@@ -13214,6 +13218,18 @@
       return true;
     };
     let acceptedBootstrap = null;
+    let workerClickAt = null;
+    const workerSendEpoch = epoch;
+    const acceptedWorkerRequest = clickedAt => {
+      workerClickAt ??= clickedAt;
+      const sent = sentRequestSince(clickedAt, workerSendEpoch);
+      const proof = sent && acceptedNativeSends.get(sent.id);
+      const route = CLF_DOM.conversationId();
+      if (!proof || !route || proof.conversationId !== route || !reportingBootstrap() ||
+          (conversationId && conversationId !== route)) return null;
+      acceptedBootstrap ||= { conversationId: route, epoch, messageId: sent.id };
+      return { id: sent.id, accepted: true, conversationId: route };
+    };
     const bootstrapConversation = () => {
       const found = CLF_DOM.conversationId();
       if (!found || (conversationId && conversationId !== found) ||
@@ -13221,6 +13237,7 @@
       // The Send request can name the exact user message before ChatGPT mounts the opening
       // question. That receipt is already tied to the app-authorized native click and this
       // destination route, so do not wait for a potentially huge Markdown bubble to hydrate.
+      if (!acceptedBootstrap && boot.type === 'worker' && workerClickAt !== null) acceptedWorkerRequest(workerClickAt);
       if (!acceptedBootstrap) {
         const message = CLF_DOM.messages().find(message => message.role === 'user' &&
           matchesSubmittedBootstrap(message, boot.text));
@@ -13301,7 +13318,8 @@
                                   matchesSubmittedBootstrap, boot.type === 'resume' ? 30_000 : null,
                                   why => { sendRefusal = why; },
                                   currentCoreMention(), boot.type === 'resume'
-                                    ? clickedAt => sentRequestSince(clickedAt, sendEpoch) : null,
+                                    ? clickedAt => sentRequestSince(clickedAt, sendEpoch)
+                                    : boot.type === 'worker' ? acceptedWorkerRequest : null,
                                   false, reportingBootstrap))) {
       // Once send() was invoked, a missing/cleared draft cannot prove that no click
       // happened. Only the exact pre-click check above may release the dispatch.
@@ -13880,6 +13898,17 @@
     sentRequests.push({ id: ids[0], at, epoch });
     while (sentRequests.length > 8) sentRequests.shift();
     // A Send still waiting on its receipt re-checks now rather than on the next page mutation.
+    for (const check of pageViewChecks) void check();
+  });
+  window.addEventListener('message', (event) => {
+    if (!alive || event.source !== window || event.origin !== location.origin || event.data?.type !== 'cos-send-accepted') return;
+    const { messageId, conversationId: route, observedAt } = event.data;
+    const sent = sentRequests.find(entry => entry.id === messageId);
+    if (!sent || !Number.isFinite(observedAt) || observedAt > sent.at || sent.at - observedAt > SENT_REQUEST_MS ||
+        typeof route !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(route)) return;
+    if (acceptedNativeSends.has(messageId)) return;
+    acceptedNativeSends.set(messageId, { conversationId: route });
+    if (acceptedNativeSends.size > 8) acceptedNativeSends.delete(acceptedNativeSends.keys().next().value);
     for (const check of pageViewChecks) void check();
   });
   window.addEventListener('message', (event) => {

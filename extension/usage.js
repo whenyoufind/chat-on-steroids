@@ -427,10 +427,10 @@
       // conversation, `stream` is per response, and an event naming a *different* conversation —
       // or more than one — still abstains exactly as before. Measured on the live page and
       // reported in #393; without it `readOrigin` abstained on every turn.
-      if (conversations.size > 1) return;
+      if (conversations.size > 1) { stream.sendAmbiguous = true; return; }
       if (conversations.size === 1) {
         const seen = conversations.values().next().value;
-        if (stream.conversationId && stream.conversationId !== seen) { stream.conversationId = null; return; }
+        if (stream.conversationId && stream.conversationId !== seen) { stream.sendAmbiguous = true; stream.conversationId = null; return; }
         stream.conversationId = seen;
       }
       const conversationId = conversations.size === 1 ? conversations.values().next().value : stream.conversationId;
@@ -444,9 +444,13 @@
         body?.input_message?.metadata?.request_id]
         .filter(id => typeof id === 'string' && REQUEST.test(id)));
       const sightings = appSightingsOf(body?.message);
-      return requestIds.size || sightings.length ? { conversationId, requestIds: [...requestIds], sightings } : null;
+      // Only a complete native assistant message on this response proves that
+      // generation has begun. The request id alone is not required for this proof.
+      const assistantStarted = !stream.sendAmbiguous && body?.message?.author?.role === 'assistant' &&
+        typeof body.message.id === 'string' && CONVERSATION.test(body.message.id);
+      return requestIds.size || sightings.length || assistantStarted ? { conversationId, requestIds: [...requestIds], sightings, assistantStarted } : null;
   }
-  async function inspectRequestOrigins(response, observedAt) {
+  async function inspectRequestOrigins(response, observedAt, sentMessageId) {
     if (!active) return;
     let url;
     try { url = new URL(response.url); } catch { return; }
@@ -468,9 +472,14 @@
     const decoder = new TextDecoder(), emitted = new Set(), stream = {}, traced = new Set();
     let bytes = 0, buffer = '';
     const sighted = new Set();
+    let sendAccepted = false;
     const scan = (frame) => {
       const origin = readOrigin(frame, stream);
       if (!origin) return;
+      if (!sendAccepted && sentMessageId && origin.assistantStarted && active) {
+        sendAccepted = true;
+        post({ type: 'cos-send-accepted', messageId: sentMessageId, conversationId: origin.conversationId, observedAt }, location.origin);
+      }
       const newSightings = (origin.sightings || []).filter(sighting => !sighted.has(sighting.requestId)).slice(0, 16 - sighted.size);
       if (newSightings.length) {
         for (const sighting of newSightings) sighted.add(sighting.requestId);
@@ -607,7 +616,10 @@
       // The same request is the one record of a question that ChatGPT cannot redraw away: a new
       // chat's first question can leave the page before it is read once (#942). Its exact id lets
       // the isolated world confirm the Send it just clicked. Ids only: the prompt stays here.
-      if (messageIds.length === 1) post({ type: 'cos-send-request', messageIds, observedAt }, location.origin);
+      if (messageIds.length === 1) {
+        post({ type: 'cos-send-request', messageIds, observedAt }, location.origin);
+        return messageIds[0];
+      }
     } catch { /* A body this reader does not understand proves nothing. */ }
   }
   const inspectedResponses = new WeakSet();
@@ -636,7 +648,7 @@
     observedFetch = function (...args) {
       // Request order fences late responses, not accounts. No account identity is inferred.
       const observedAt = Date.now(), order = ++requestOrder;
-      noteSendModel(args, observedAt);
+      const sentMessageId = active ? noteSendModel(args, observedAt) : null;
       const resume = active ? resumeRequest(args) : null;
       const sentTo = active ? sendConversation(args) : null;
       const result = downstreamFetch.apply(this, args);
@@ -667,7 +679,7 @@
         void inspectDeleted(response, method, sentTo, responseAt).catch(() => {});
         void inspect(response, observedAt, order).catch(() => {});
         void inspectSystemHints(response).catch(() => {});
-        if (method === 'POST') void inspectRequestOrigins(response, observedAt).catch(() => {});
+        if (method === 'POST') void inspectRequestOrigins(response, observedAt, sentMessageId).catch(() => {});
         void inspectOtherStreams(response).catch(() => {});
       }).catch(() => {
         // Network rejection only retires custody; it cannot prove that the stream is gone.

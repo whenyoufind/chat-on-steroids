@@ -18560,7 +18560,7 @@ describe('the fresh chat the app opened', () => {
    */
   describe('a choice ChatGPT takes back when the picker closes (#2085)', () => {
     const gone = { model: 'gpt-6-thinking', effort: 'medium' }, chosen = { model: 'gpt-6-thinking', effort: 'high' };
-    const run = async (outcomes: Array<{ confirmed: boolean; failure?: string; failedPhase?: string; after?: typeof gone }>) => {
+    const run = async (outcomes: Array<{ confirmed: boolean; failure?: string; failedPhase?: string; after?: typeof gone; before?: typeof gone; selected?: typeof gone | null; closed?: boolean }>) => {
       let release!: (value: unknown) => void;
       const redeemed = new Promise(resolve => { release = resolve; });
       const workerChat = '27272727-3838-4949-8a8a-909090909090';
@@ -18581,7 +18581,7 @@ describe('the fresh chat the app opened', () => {
         const outcome = outcomes[Math.min(picks, outcomes.length - 1)]!;
         picks++;
         diagnostic({ outcome: outcome.confirmed ? 'confirmed' : 'failed', failure: outcome.failure ?? null, failedPhase: outcome.failedPhase ?? null,
-          selected: chosen, after: outcome.after ?? chosen });
+          selected: outcome.selected === undefined ? chosen : outcome.selected, before: outcome.before ?? null, after: outcome.after ?? chosen, closed: outcome.closed ?? true });
         return outcome.confirmed;
       });
       release({ ok: true, command: { id: 'cmd-takeback', type: 'worker', text: 'Worker task', agent: 'worker-1', model: 'gpt-6-thinking', reasoningEffort: 'high' } });
@@ -18595,6 +18595,28 @@ describe('the fresh chat the app opened', () => {
       expect(seen.picks).toBe(2);
       expect(seen.attempts).toEqual([1, 2]);
       expect(seen.steps).toContain('sending');
+    });
+
+    it('retries the observed opening drift once before inserting any worker text', async () => {
+      const seen = await run([{ confirmed: false, failure: 'changed', failedPhase: 'open', before: chosen, selected: null, after: gone }, { confirmed: true }]);
+      expect(seen.picks).toBe(2);
+      expect(seen.attempts).toEqual([1, 2]);
+      expect(seen.steps.filter(step => step === 'inserting')).toHaveLength(1);
+      expect(seen.steps.filter(step => step === 'sending')).toHaveLength(1);
+    });
+
+    it.each([
+      { closed: false, after: gone }, { closed: true, after: chosen }
+    ])('does not retry opening drift without a closed picker and changed readable pair (%j)', async ({ closed, after }) => {
+      const seen = await run([{ confirmed: false, failure: 'changed', failedPhase: 'open', before: chosen, selected: null, after, closed }]);
+      expect(seen.picks).toBe(1);
+      expect(seen.steps).not.toContain('sending');
+    });
+
+    it('stops after one retry when opening drift persists', async () => {
+      const seen = await run([{ confirmed: false, failure: 'changed', failedPhase: 'open', before: chosen, selected: null, after: gone }]);
+      expect(seen.picks).toBe(2);
+      expect(seen.steps).not.toContain('sending');
     });
 
     it('stops after the second attempt when ChatGPT takes the choice back again', async () => {
@@ -19138,6 +19160,34 @@ describe('the fresh chat the app opened', () => {
     expect(failed).toMatchObject({ id: 'cmd-native-edit-diagnostic', error: 'ChatGPT refused the inserted text (native_edit_rejected)' });
     expect(failed?.error).not.toContain('Private test brief');
     expect(composerText(live.document)).toBe('');
+  });
+
+  it.each([true, false])('accepts a worker from native generation without a rendered question (%s)', async accepted => {
+    const workerChat = '22222222-3333-4444-5555-666666666666';
+    const questionId = '6ac024bb-486c-83e8-bf8e-4be1147847d4';
+    let clicks = 0;
+    live = await harness('https://chatgpt.com/?clf=cmd-native-worker', {
+      redeem: () => ({ ok: true, command: { id: 'cmd-native-worker', type: 'worker', text: 'Worker task', agent: 'worker-1' } }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        clicks++;
+        const window = document.defaultView!;
+        const observedAt = window.Date.now();
+        window.dispatchEvent(new window.MessageEvent('message', { source: window, origin: 'https://chatgpt.com',
+          data: { type: 'cos-send-request', messageIds: [questionId], observedAt } }));
+        dom.reconfigure({ url: `https://chatgpt.com/c/${workerChat}` });
+        document.querySelector('#prompt-textarea')!.textContent = '';
+        if (accepted) window.dispatchEvent(new window.MessageEvent('message', { source: window, origin: 'https://chatgpt.com',
+          data: { type: 'cos-send-accepted', messageId: questionId, conversationId: workerChat, observedAt } }));
+      });
+    });
+    await settle(1500);
+    live.hook.observe();
+    await settle(1000);
+    expect(clicks).toBe(1);
+    expect(live.sent.filter(message => message.type === 'ack' && message.status === 'sent')).toEqual(accepted
+      ? [expect.objectContaining({ id: 'cmd-native-worker', conversationId: workerChat })] : []);
   });
 
   it('sends a worker bootstrap whose task is shorter than the text it verifies', async () => {

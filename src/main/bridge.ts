@@ -323,14 +323,17 @@ const RATE_LIMIT = 900;
  */
 export const COMMAND_DEADLINE_MS = 90_000;
 /** A missing redemption ends this one opening attempt; it never licenses another tab.
- * The absolute invitation lifetime also bounds commands waiting behind another bootstrap.
+ * Outside the dedicated worker window, the absolute invitation lifetime also bounds queued commands.
  * 120 s: it was 20 s, then 45 s (a fresh tab takes about 15 s at the 90th percentile, and two worker
  * tabs beside other tabs both missed 20 s, VM 2026-10-06). 45 s still cut off real runs: two
  * reports (#2270, #2298) show fresh workers failed at exactly 45 s, 15 s before the 60 s fallback
  * tab could run, and a worker that did start on the same machine took 62 s to its first call. */
 export const WORKER_REDEEM_MS = 120_000;
-/** Absolute fresh-worker lifetime from the invitation: page redemption, then the ordinary page/send deadline. */
+/** Absolute fresh-worker bootstrap budget: redemption plus ordinary page/Send time. */
 export const WORKER_BOOTSTRAP_LIMIT_MS = WORKER_REDEEM_MS + COMMAND_DEADLINE_MS;
+/** A dedicated Firefox window admits only one fresh bootstrap at a time. Queueing has its own
+ * finite lifetime, separate from the page's actual opening/Send budget. */
+const WORKSPACE_WORKER_QUEUE_MS = 15 * 60_000;
 /**
  * How long a worker's page that reported Send has for its receipt (#1086). On a loaded machine
  * pages said "sending the task" and the app gave the workers up at the ordinary deadline anyway,
@@ -502,6 +505,8 @@ interface Command {
    * already on it.
    */
   claimedAt: number | null;
+  /** First durable handout in the dedicated worker window, never renewed by redemption. */
+  openingAt?: number;
   /** Transient uncollected placement, owned by this command and removed on handout. */
   placement?: { conversationId: string | null; background: boolean };
   /**
@@ -621,6 +626,7 @@ interface DurableCommandRecord {
   createdAt: number;
   phase: CommandPhase;
   claimedAt: number | null;
+  openingAt?: number;
   owner: string | null;
   lastError: string | null;
 }
@@ -701,9 +707,37 @@ function bindLeasedWorkerCommand(agent: string | null, commandId: string | null,
       command.spec.type === 'worker' &&
       command.spec.agent === agent &&
       swarmRunning(command.spec.runId) &&
-      command.claimedAt !== null
+      command.claimedAt !== null && command.owner !== null
   );
   return pending?.spec.type === 'worker' ? bindConversation(agent, conversation, pending.spec.runId) : false;
+}
+
+/** A native turn/request is stronger than the page's pending bootstrap ACK: the
+ * provider has begun work in the exact bound worker conversation. Commit the same
+ * receipt (broker first, command ledger second), not a second completion state.
+ * Merely reporting the pre-click `sending` step never grants this authority. */
+async function commitObservedWorkerOpening(agent: string | null, commandId: string | null, conversation: string): Promise<boolean> {
+  if (!workspaceWorkerWindow() || !agent || !commandId || isChatBlocked(conversation)) return false;
+  const command = commands.find(entry => entry.id === commandId);
+  if (!command || command.spec.type !== 'worker' || command.spec.agent !== agent || !command.owner ||
+      agentConversation(agent, command.spec.runId) !== conversation) return false;
+  const owner = command.owner, spec = command.spec;
+  try {
+    if (!await persistCriticalSwarmNow()) return false;
+    if (!commands.includes(command) || command.owner !== owner || command.spec !== spec ||
+        agentConversation(agent, spec.runId) !== conversation) return false;
+    if (await finalizeCommand(command, { id: command.id, client: owner, conversationId: conversation,
+      outcome: 'committed', committed: true, error: null, completedAt: Date.now() })) {
+      logInfo(`bridge: ${specKey(spec)} opening committed from native activity before page ACK`);
+      await deliver();
+      wakeBrowserWork();
+      return true;
+    }
+  } catch (error) {
+    // Normal exact ACK remains the recovery path if storage is not ready.
+    logWarn(`bridge: could not commit observed worker opening ${commandId}: ${String(error)}`);
+  }
+  return false;
 }
 /**
  * Worker/revival transports already removed from live delivery but still kept in durable
@@ -4271,7 +4305,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       ? body['agent']
       : null;
     const reportedCommandId = typeof body['agentCommandId'] === 'string' ? body['agentCommandId'] : null;
-    bindLeasedWorkerCommand(reportedAgent, reportedCommandId, id);
 
     // This is the live-turn ownership handshake, deliberately separate from transcript
     // delivery. A fresh ChatGPT conversation can expose metadata.request_id before its
@@ -4298,6 +4331,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return held !== null && held.conversationId !== id;
     });
     const blocked = new Set(conflicts);
+    const workerBound = requestIds.some(requestId => !blocked.has(requestId)) && !isChatBlocked(id) &&
+      mayTakeWorkers(req) && bindLeasedWorkerCommand(reportedAgent, reportedCommandId, id);
     const unresolved = calls.filter((call) => call.requestId && !blocked.has(call.requestId) && requestCorrelation(call.requestId) === null);
     const observations: ChatObservation[] = unresolved.length > 0
       ? [{ kind: 'tool_evidence', time: Date.now(), calls: unresolved }]
@@ -4306,12 +4341,14 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // first-observation semantics and making this one atomic operation from the page's view.
     const sessionId = await recordRequestEvidence(id, observations);
     const confirmed = requestIds.filter((requestId) => requestCorrelation(requestId)?.conversationId === id);
+    const openingCommitted = workerBound && confirmed.length > 0 && await commitObservedWorkerOpening(reportedAgent, reportedCommandId, id);
     return json(res, 200, {
       ok: true,
       conversationId: id,
       sessionId,
       requestIds,
       confirmed,
+      ...(openingCommitted ? { workerOpeningCommitted: reportedCommandId } : {}),
       conflicts,
       complete: conflicts.length === 0 && confirmed.length === requestIds.length
     }, origin);
@@ -4336,11 +4373,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       ? body['agent']
       : null;
     const reportedCommandId = typeof body['agentCommandId'] === 'string' ? body['agentCommandId'] : null;
-    bindLeasedWorkerCommand(reportedAgent, reportedCommandId, id);
+    const parsed = parseObservations(body['events']);
+    const workerBound = !isChatBlocked(id) && mayTakeWorkers(req) &&
+      bindLeasedWorkerCommand(reportedAgent, reportedCommandId, id);
     // This reports attachment only. The recorder below owns actual work and replay deduplication.
     const revived = noteAgentAlive(id, 'page');
     if (revived?.report) await recordAgentMessage(revived.report, 'sent', id);
-    const parsed = parseObservations(body['events']);
     // App sightings only teach connector identity (proof: a request this app served). They are
     // never transcript content and on their own must not create or touch a session.
     const sightings = parsed.flatMap(item => item.kind === 'app_sightings' ? item.apps ?? [] : []);
@@ -4356,6 +4394,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!observations.length && parsed.length) return json(res, 200, { ok: true, stored: 0 }, origin);
     observationWritesInFlight += 1;
     let committed: { sessionId: string | null; stored: number; wake: boolean } | undefined;
+    let openingCommitted = false;
     try {
       // /compact normally commits B's identity from the marked destination message. If that
       // checkpoint request was lost, the service worker's independently durable journal
@@ -4410,6 +4449,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         throw err;
       }
       const superseded = await conversationWasSuperseded(id);
+      if (workerBound && !superseded && !isChatBlocked(id) &&
+          ((result.activity.working && observations.some(observation => observation.kind === 'turn_start' || observation.kind === 'assistant_message')) ||
+           observations.some(observation => observation.kind === 'user_message' && observation.authoredNow === true && !!observation.messageId))) {
+        openingCommitted = await commitObservedWorkerOpening(reportedAgent, reportedCommandId, id);
+      }
       if (!superseded && !isChatBlocked(id) && result.activity.working && result.activity.at) {
         const woke = result.activity.startedAt !== undefined
           ? noteAgentAlive(id, 'turn', result.activity.startedAt)
@@ -4492,7 +4536,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         logWarn(`projects: chat ${recordedSession} stays outside the project linked to ${chatgptProject}: ${error instanceof Error ? error.message : String(error)}`));
     }
     if (committed?.wake) wakeBrowserWork();
-    return json(res, 200, { sessionId: committed!.sessionId, stored: committed!.stored }, origin);
+    return json(res, 200, { sessionId: committed!.sessionId, stored: committed!.stored,
+      ...(openingCommitted ? { workerOpeningCommitted: reportedCommandId } : {}) }, origin);
   }
 
   if (route === '/reveal/failed' && req.method === 'POST') {
@@ -6088,6 +6133,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return json(res, 404, { error: 'no_such_command' }, origin);
     }
     if (!mayTakeWorkers(req) && workerCommand(command.spec)) return json(res, 409, { error: 'wrong_worker_browser' }, origin);
+    if (command.spec.type === 'worker' && workspaceWorkerWindow() && command.claimedAt === null) {
+      // A marker observed before its durable opening grant cannot bypass the worker queue.
+      return json(res, 503, { error: 'worker_opening_queued', retryable: true }, origin);
+    }
     if (command.spec.type === 'stop') {
       if (!client || Date.now() - command.createdAt >= STOP_COMMAND_TIMEOUT_MS || reportedConversation !== command.spec.conversationId || !await stopCommandCurrent(command.spec))
         return json(res, 409, { error: 'stop_turn_changed' }, origin);
@@ -7581,6 +7630,7 @@ function durableCommand(command: Command): DurableCommandRecord {
     createdAt: command.createdAt,
     phase: commandPhase(command),
     claimedAt: command.claimedAt,
+    ...(command.openingAt !== undefined ? { openingAt: command.openingAt } : {}),
     owner: command.owner,
     lastError: command.lastError
   };
@@ -7666,10 +7716,13 @@ async function persistCommandLease(
   return writeCommandTransition(command, async () => {
     if (!commands.includes(command)) return false;
     if (owner !== null && command.owner !== null && command.owner !== owner && !allowOwnerTakeover) return false;
+    const openingAt = command.openingAt ?? (command.spec.type === 'worker' && workspaceWorkerWindow() &&
+      command.claimedAt === null && owner === null ? claimedAt : undefined);
     const record: DurableCommandRecord = {
       ...durableCommand(command),
       phase: 'leased',
       claimedAt,
+      ...(openingAt !== undefined ? { openingAt } : {}),
       owner
     };
     try {
@@ -7684,6 +7737,7 @@ async function persistCommandLease(
     }
     if (!commands.includes(command)) return false;
     command.claimedAt = claimedAt;
+    command.openingAt = openingAt;
     command.owner = owner;
     return true;
   });
@@ -7830,6 +7884,7 @@ function queue(spec: CommandSpec): Command {
       // which is precisely the storm of duplicate chats this queue exists to prevent.
       existing.createdAt = Date.now();
       existing.claimedAt = null;
+      delete existing.openingAt;
       // Any page that redeemed the previous payload no longer owns the replacement. Current
       // pages echo their document client on ACK, so a late result from that old payload is
       // refused by /commands/ack rather than applied to this newer one.
@@ -8525,9 +8580,17 @@ async function captureRecordedBrief(
  * opens a URL in whichever browser it resolves to, which with the extension in two browsers is
  * not necessarily the one chat A is in.
  */
+function workspaceBrowserPolling(): boolean {
+  const browser = externalExtension?.browserId;
+  return workspaceWorkerWindow() && externalExtensionPresent() && externalExtension?.engine === 'gecko' &&
+    !!browser;
+}
+
 function offerPlacement(command: Command): boolean {
   const home = commandHomeConversation(command.spec);
-  const worker = command.spec.type === 'worker' && browserWakeConnected();
+  // Firefox suspends its wake socket between HTTP polls. A recently polling
+  // selected companion can still place the next tab in its existing workspace.
+  const worker = command.spec.type === 'worker' && (browserWakeConnected() || workspaceBrowserPolling());
   const held = command.spec.type === 'resume' && home !== null && chatHolders(home).length > 0;
   if (!worker && !held && (!home || home !== placementCollector)) return false;
   command.placement = { conversationId: home, background: worker && (workspaceWorkerWindow() || getConfig().ui.backgroundChats === true) };
@@ -10751,6 +10814,9 @@ async function browserTabPolicy(openConversations: Set<string>) {
       .filter(id => openConversations.has(id) && !protectedChats.has(id)).sort(),
     conversationActivityAt: Object.fromEntries(lastActivity),
     managedConversations: [...managed].sort(),
+    // Explicit app-created chats, not a prime merely because it has workers.
+    workspaceConversations: summaries.filter(row => row.origin?.kind === 'desktop' && row.conversationId && openConversations.has(row.conversationId))
+      .map(row => row.conversationId!).sort(),
     // Managed includes ordinary/prime sessions for lifecycle bookkeeping; it
     // does not authorize moving those sessions into the separate worker window.
     workerConversations: [...new Set([
@@ -12827,6 +12893,9 @@ function armPlacementFallback(command: Command): void {
       );
       return;
     }
+    // A live Gecko companion owns workspace placement even if its wake socket
+    // sleeps. Do not scatter OS --new-window calls across the desktop while it polls.
+    if (current.spec.type === 'worker' && workspaceBrowserPolling()) return;
     // Withdraw an offer nobody ever collected, so a late poll cannot open a second chat for a
     // command this app is about to open itself.
     delete current.placement;
@@ -12938,10 +13007,11 @@ function commandDeadlineDelay(command: Command, now = Date.now()): number {
     if (continuation?.state === 'claimed') return continuation.touchedAt + CONTINUATION_TTL_MS - now;
   }
   if (command.spec.type === 'worker') {
-    // Absolute, from the invitation. Whatever else this command is waiting for, the slot it
-    // holds stops being `invited` by this instant. A command still in line has no clock of its
-    // own: every ending of the command ahead of it calls deliver(), and this limit is the fence.
-    const limit = command.createdAt + WORKER_BOOTSTRAP_LIMIT_MS;
+    // Outside the dedicated workspace, preserve the absolute invitation deadline.
+    // The dedicated window instead gives its waiting jobs a bounded queue lifetime,
+    // then starts their separate browser budget at the first durable handout.
+    if (command.claimedAt === null && workspaceWorkerWindow()) return command.createdAt + WORKSPACE_WORKER_QUEUE_MS - now;
+    const limit = (command.openingAt ?? command.createdAt) + WORKER_BOOTSTRAP_LIMIT_MS;
     if (command.claimedAt === null) return limit - now;
     // Opened but not yet redeemed: the page's round trip, not its typing budget. A browser this
     // app had to start is given its launch window on top, since nothing can redeem before it is up.
@@ -12952,7 +13022,7 @@ function commandDeadlineDelay(command: Command, now = Date.now()): number {
     const { step, stepAt } = command.progress ?? {};
     // Once the page owns the command, each later stage it reports gets the ordinary budget from its
     // own report instead of from the offer, so a page that redeemed late is not failed at once. The
-    // invitation's absolute limit stays the ceiling.
+    // absolute bootstrap limit stays the ceiling.
     const progressed = command.progress?.stageAt !== undefined ? command.progress.stageAt + COMMAND_DEADLINE_MS : command.claimedAt + COMMAND_DEADLINE_MS;
     const ordinary = Math.min(Math.max(command.claimedAt + COMMAND_DEADLINE_MS, progressed), limit);
     // A page that said it is sending may already have delivered the task; its receipt gets a window.
@@ -12976,8 +13046,8 @@ function rearmRetainedCommandDeadlines(): void {
   const now = Date.now();
   const expired: Command[] = [];
   for (const command of commands) {
-    // Worker bootstraps join revivals in being clocked before anyone claims them: their limit is
-    // absolute from the invitation, so a restart must not hand a restored one an unbounded wait.
+    // Queued and opening workers, like revivals, have finite deadlines. Restart must
+    // preserve their original invitation/handout rather than give them unbounded wait.
     const automaticResume =
       command.spec.type === 'resume' && continuationByToken(command.spec.token)?.automatic === true;
     if (
@@ -13065,6 +13135,8 @@ export function commandExpiryReasonForTests(command: Pick<Command, 'lastError' |
 /** Timer and sweep describe the same delivery evidence, preserving a recorded failure. */
 function commandExpiryReason(command: Command): string {
   if (command.lastError) return command.lastError;
+  if (command.spec?.type === 'worker' && command.claimedAt === null && workspaceWorkerWindow())
+    return 'the worker opening queue expired before a browser slot became available';
   // A command no page ever took (no owner) is not "a chat this app opened": a Stop sent into a chat whose tab
   // is closed read "the chat this app opened did not report back (no browser opened it)", which contradicts itself (#2103).
   if (command.claimedAt !== null && command.owner === null) return `no page picked this command up before its deadline (${commandProgress(command)})`;
@@ -13401,14 +13473,18 @@ const isLeased = (command: Command): boolean => {
 
 /**
  * The next unhanded command. Each marker has its own durable document claim and
- * exact receipt; waiting for one page cannot hold another command's opening authority.
- * In particular, a stalled automatic resume must not expire unrelated worker invitations.
+ * exact receipt. The dedicated worker window serializes fresh worker openings only;
+ * elsewhere they are independent. A stalled resume never holds unrelated worker invitations.
  */
 function nextDeliverable(): Command | null {
   if (commandWrites.size > 0) return null;
   // A spent lease stays spent even after its deadline; only expiry settles it.
+  // Gecko's dedicated worker window has one native render surface. Serialize startup,
+  // not execution: binding/terminal failure retires the command, admitting its sibling.
+  // Resumes are independent and must not block this queue (or be blocked by it).
+  const workerOpening = workspaceWorkerWindow() && commands.some(command => command.spec.type === 'worker' && command.claimedAt !== null);
   return commands.find((command) => command.claimedAt === null &&
-    (command.spec.type === 'worker' || command.spec.type === 'resume')) ?? null;
+    (command.spec.type === 'resume' || (command.spec.type === 'worker' && !workerOpening))) ?? null;
 }
 
 /**
@@ -13797,7 +13873,10 @@ function planCommandRestore(
       spec,
       createdAt,
       claimedAt,
-        timer: null,
+      ...(spec.type === 'worker' && claimedAt !== null && typeof raw.openingAt === 'number' &&
+        Number.isFinite(raw.openingAt) && raw.openingAt >= createdAt && raw.openingAt <= claimedAt &&
+        raw.openingAt <= createdAt + WORKSPACE_WORKER_QUEUE_MS ? { openingAt: raw.openingAt } : {}),
+      timer: null,
       lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
       owner: leased && typeof raw.owner === 'string' ? raw.owner.slice(0, 64) : null
     });

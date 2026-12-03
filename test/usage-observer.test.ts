@@ -232,6 +232,21 @@ describe('MAIN-world usage projection', () => {
     expect(h.posts.filter(row => row.type === 'cos-send-model')).toHaveLength(1);
   });
 
+  it('proves native generation for the exact submitted user id without a connector request', async () => {
+    const h = harness(), conversation_id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const messageId = '2bd27eea-290d-444c-bc46-1487f143d603';
+    const assistant = { id: 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff', author: { role: 'assistant' } };
+    const init = { method: 'POST', body: JSON.stringify({ action: 'next', messages: [{ id: messageId, author: { role: 'user' } }] }) };
+    await h.feedSse([`data: ${JSON.stringify({ conversation_id })}\n\n`], init);
+    expect(h.posts.filter(row => row.type === 'cos-send-accepted')).toEqual([]);
+    await h.feedSse([`data: ${JSON.stringify({ conversation_id })}\n\n`, `data: ${JSON.stringify({ message: assistant })}\n\n`], init);
+    expect(h.posts.filter(row => row.type === 'cos-send-accepted')).toEqual([
+      { type: 'cos-send-accepted', messageId, conversationId: conversation_id, observedAt: expect.any(Number) }
+    ]);
+    await h.feedSse([`data: ${JSON.stringify({ conversation_id })}\n\n`, `data: ${JSON.stringify({ conversation_id: 'cccccccc-dddd-4eee-8fff-aaaaaaaaaaaa', message: assistant })}\n\n`], init);
+    expect(h.posts.filter(row => row.type === 'cos-send-accepted')).toHaveLength(1);
+  });
+
   it('joins a request id in input_message to the conversation the same response named', async () => {
     const h = harness(), conversation_id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     const request_id = '11111111-2222-4333-8444-555555555555';
