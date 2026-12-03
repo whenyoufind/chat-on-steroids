@@ -24673,6 +24673,71 @@ describe('the goal loop', () => {
     expect(live.document.querySelector('.clf-goal-history-start')).toBeNull();
   });
 
+  it('selects the latest anonymous rendered answer for explicit idle Goal history', async () => {
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      settings_set: () => ({ ok: true, data: { goal: { enabled: true, own: true, mode: 'goal', hasKey: true, historyStartStatus: 'started' } } })
+    });
+    userTurn(live.document, 'old-question', 'Old task', { sent: false });
+    prose(live.document, assistantTurn(live.document, 'old-turn', []), 'old-answer', 'Old answer');
+    userTurn(live.document, 'latest-question', 'Finish the parser.', { sent: false });
+    const latest = assistantTurn(live.document, 'latest-turn', []);
+    const markdown = live.document.createElement('div');
+    markdown.className = 'markdown';
+    markdown.textContent = 'The parser still has two failing tests.';
+    latest.append(markdown);
+    await live.hook.pullActivity();
+    live.hook.observe(); await settle();
+    live.hook.injectControl(); live.hook.toggleMenu();
+    (live.document.querySelector('.clf-goal-history-start') as HTMLButtonElement).click();
+    await settle(800);
+    expect(live.sent.filter(message => message.type === 'settings_set')).toMatchObject([
+      { conversationId: CHAT, goal: true, historyStart: true, historySource: {
+        answer: 'The parser still has two failing tests.', question: 'Finish the parser.',
+        questionId: 'm-latest-question', token: expect.any(String)
+      } }
+    ]);
+  });
+
+  it.each([false, true])('uses an explicit idle answer for Goal delivery only while unchanged (changed=%s)', async changed => {
+    let pending: any = null;
+    let draft: any = null;
+    let requestedTurn: string | null = null;
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      activity: () => ({ ok: true, data: { ...feed(draft)().data,
+        goal: { enabled: true, own: true, mode: 'goal', hasKey: true, model: MODEL, pending, draft } } }),
+      settings_set: message => {
+        const turnId = 'g-history-' + message.historySource.token;
+        pending = { turnId, replyId: 'turn:' + turnId, eventSeq: 1, acceptedAt: 123 };
+        return { ok: true, data: { goal: { enabled: true, own: true, mode: 'goal', hasKey: true, historyStartStatus: 'started' } } };
+      },
+      goal_draft: message => {
+        requestedTurn = message.turnId;
+        return { ok: true, data: { goal: { ...readyDraft('Fix the tests', 'sending'), turnId: requestedTurn } } };
+      },
+      goal_ack: () => { draft = null; pending = null; return { ok: true, data: { acknowledged: true } }; }
+    });
+    userTurn(live.document, 'question', 'Finish the parser.', { sent: false });
+    const answer = assistantTurn(live.document, 'latest', []);
+    prose(live.document, answer, 'latest-answer', 'Two tests fail.');
+    await live.hook.pullActivity(); live.hook.observe(); await settle();
+    const sends = watchSend(live.document);
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      startGenerating(live!.document, { send: false });
+    });
+    live.hook.injectControl(); live.hook.toggleMenu();
+    (live.document.querySelector('.clf-goal-history-start') as HTMLButtonElement).click();
+    await settle(800);
+    expect(requestedTurn).not.toBeNull();
+    if (changed) answer.querySelector('.markdown')!.textContent = 'A different answer.';
+    draft = { ...readyDraft('Fix the tests'), turnId: requestedTurn };
+    await live.hook.pullActivity(); await settle(800);
+    await live.hook.pullActivity(); await settle(800);
+    expect(sends()).toBe(changed ? 0 : 1);
+    if (!changed) expect(live.sent.filter(m => m.type === 'goal_draft')).toHaveLength(1);
+  });
+
   it('sends a multiline specific Goal with its own Core mention exactly once', async () => {
     const objective = 'Finish the existing task.\n\n1. Keep the tests green.\n2. Do not lose work.';
     live = await harness(`https://chatgpt.com/c/${CHAT}`, {

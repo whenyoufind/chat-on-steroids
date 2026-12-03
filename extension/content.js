@@ -1228,6 +1228,9 @@
    * /activity poll as everything else.
    */
   let goalConfig = null;
+  // A rendered-only source is authorized by the explicit click in this document,
+  // not by a later tab/reload which merely has the same URL.
+  let goalHistorySelection = null;
   /** The app's word on this chat's Retry (#2076): null from an older app, which keeps the page's own rule. */
   let appHistoryRetry = null;
   /** The chat the app last answered about at all, with or without that word (CodeRabbit on #2080). */
@@ -2054,6 +2057,7 @@
   }
 
   function resetConversation() {
+    goalHistorySelection = null;
     workspaceAvailable = false;
     workspaceSubmission = null;
     workspaceStatus = '';
@@ -8810,6 +8814,47 @@
    * the answer (or the next poll) is what moves the switch. A toggle that flips optimistically
    * and then flips back is how a user learns not to trust the control.
    */
+  function goalHistorySource() {
+    if (!conversationId || CLF_DOM.conversationId() !== conversationId ||
+        CLF_DOM.generating() || CLF_DOM.stopButton() || approvalHolding() ||
+        !CLF_DOM.composerVisible() || nativeBusy || job?.busy || desktopInputBusy || pendingTools > 0) return null;
+    const turns = CLF_DOM.turns();
+    const latest = turns.at(-1);
+    if (!latest || latest.role !== 'assistant' || !latest.node?.isConnected || isStale(latest.node)) return null;
+    const descriptor = fiberTurnFor(latest);
+    if (descriptor && (descriptor.conversationConflict || (descriptor.conversationId && descriptor.conversationId !== conversationId))) return null;
+    const publicMessages = descriptor?.conversationId === conversationId
+      ? (descriptor.messages || []).filter(message => message.stable && message.rawText?.trim()) : [];
+    const fiberAnswer = publicMessages.filter(message => message.role === 'assistant').sort((a,b) => (a.order ?? 0)-(b.order ?? 0)).at(-1);
+    const native = CLF_DOM.goalHistoryText(latest);
+    // Prefer the exact last native public block. MAIN is a second source when
+    // the native body is virtualized, or can strengthen its exact message id.
+    const answer = native?.text || fiberAnswer?.rawText;
+    const answerId = native?.id || (!native && fiberAnswer ? fiberAnswer.messageId : null);
+    if (!answer || (answerId && retiredMessages.has(answerId))) return null;
+    const questionTurn = turns.at(-2);
+    const user = questionTurn?.role === 'user' && !isStale(questionTurn.node)
+      ? CLF_DOM.messagesIn(questionTurn).filter(message => message.role === 'user' && !retiredMessages.has(message.id)).at(-1) : null;
+    const source = user && userMessageSource(user);
+    const nativeQuestion = questionTurn?.role === 'user' && !isStale(questionTurn.node)
+      ? CLF_DOM.goalHistoryText(questionTurn) : null;
+    const fiberQuestion = publicMessages.filter(message => message.role === 'user').at(-1);
+    const question = source?.text ? shownUserText(source.text, source.markdown, user.text)
+      : nativeQuestion?.text || (fiberQuestion ? shownUserText(fiberQuestion.rawText, fiberQuestion.markdown) : '');
+    const questionId = user?.id || nativeQuestion?.id || fiberQuestion?.messageId || null;
+    return { answer: answer.slice(0, 256000), question: question.slice(0, 256000),
+      ...(answerId ? { answerId } : {}), ...(questionId ? { questionId } : {}),
+      anchor: String(latest.id || '').slice(0, 200) };
+  }
+
+  function goalHistoryMatches(forTurn) {
+    if (!forTurn?.startsWith('g-history-')) return true;
+    const selection = goalHistorySelection;
+    if (!selection || selection.turnId !== forTurn || selection.conversationId !== conversationId || selection.epoch !== epoch) return false;
+    const source = goalHistorySource();
+    return !!source && JSON.stringify(source) === JSON.stringify(selection.source);
+  }
+
   async function setSetting(key, on, historyStart = false) {
     if (menuBusy || (objectiveBusy && (key === 'goal' || key === 'loop'))) return;
     if (
@@ -8826,18 +8871,34 @@
     objectiveError = '';
     renderMenu();
     try {
+      let historySource = null;
+      let historyPageBusy = false;
       if (historyStart && target) {
         await refreshFiber();
         if (!onTarget()) return;
         observe();
         await flush();
         if (!onTarget()) return;
+        const first = goalHistorySource();
+        await Promise.resolve();
+        if (!onTarget()) return;
+        const second = goalHistorySource();
+        historyPageBusy = CLF_DOM.generating() || !!CLF_DOM.stopButton() || approvalHolding() ||
+          nativeBusy || !!job?.busy || desktopInputBusy || pendingTools > 0;
+        if (first && second && !historyPageBusy && JSON.stringify(first) === JSON.stringify(second)) {
+          const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 14)}`;
+          goalHistorySelection = { conversationId: target, epoch: targetEpoch, turnId: `g-history-${token}`, source: second };
+          historySource = { ...second, token };
+        } else {
+          goalHistorySelection = null;
+        }
       }
       const reply = await ask({
         type: 'settings_set',
         ...(conversationId ? { conversationId } : {}),
         [key]: on,
-        ...(key === 'goal' && on && conversationId ? (historyStart ? { historyStart: true } : { userStart: true }) : {})
+        ...(key === 'goal' && on && conversationId ? (historyStart ? { historyStart: true,
+          ...(historySource ? { historySource } : {}), ...(historyPageBusy ? { historyPageBusy: true } : {}) } : { userStart: true }) : {})
       });
       if (!onTarget()) return;
       if (reply && reply.ok === true && reply.data) {
@@ -11786,6 +11847,9 @@
     const pending = goalConfig && goalConfig.pending;
     if (!pending || !pending.replyId || !pending.turnId || !conversationId) return;
     if (!goalUsable() || goalConfig?.queuePending || goalBusy || (pending.listenUntil ?? 0) > Date.now()) return;
+    // Rendered-only history is a one-document selection, never authority to
+    // stop a new generation or recover a different page after reload.
+    if (!goalHistoryMatches(pending.turnId)) return;
     if (CLF_DOM.generating()) {
       goalBusy = true;
       const target = conversationId, forEpoch = epoch, revision = turnProgressRevision;
@@ -12070,6 +12134,7 @@
       await ask({ type: 'goal_ack', conversationId, token: draft.token }).catch(() => undefined);
       return;
     }
+    if (!goalHistoryMatches(draft.turnId)) return;
     if (goalWasSpent(conversationId, `busy:${draft.token}`)) return deferGoalDraftForWork(draft);
     if (goalConfig?.queuePending) return;
     // Chats working at once (#1694): the app says this ready message waits for a slot or ChatGPT's
@@ -12169,7 +12234,7 @@
       // must not restore text into a replacement editor or a user's intervening edit.
       preparedDraft = CLF_DOM.captureComposerDraft(CLF_DOM.composerText() || '', onDocument);
       await sleep(200);
-      const current = () => onDocument() && goalUsable() &&
+      const current = () => onDocument() && goalUsable() && goalHistoryMatches(draft.turnId) &&
         (sendAttempted || (((goalConfig?.afterTurn !== true && !goalConfig?.pending?.silenceSourceTurnId) || turnProgressRevision === workRevision) &&
           goalDraft?.token === draft.token && preparedDraft.current()));
       if (!current()) return;
@@ -12181,7 +12246,7 @@
           workResumed = true;
           return false;
         }
-        if (!sendCurrent() || !current() || !authorization?.ok || !authorization.data) return false;
+        if (!sendCurrent() || !current() || !authorization?.ok || !authorization.data || !goalHistoryMatches(draft.turnId)) return false;
         const allowed = authorization.data.goal;
         const ready = allowed?.draft;
         if (!allowed || !ready || ready.token !== draft.token || ready.stage !== 'ready' || ready.reply !== draft.reply ||
@@ -12193,7 +12258,8 @@
         rememberUserSend(true);
         sendAttempted = true;
         return true;
-      });
+      }, undefined, undefined, undefined, undefined, undefined, undefined, false,
+        draft.turnId.startsWith('g-history-') ? onDocument : null);
       if (!onDocument() || !sendAttempted) return;
       const ownsDraft = goalDraft?.token === draft.token;
       if (ownsDraft) goalDraft = null;

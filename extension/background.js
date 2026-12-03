@@ -5831,8 +5831,16 @@ const HANDLERS = {
     // both. Pass through whichever one the sheet actually moved.
     if (typeof message.goal === 'boolean') {
       body.goal = message.goal;
-      if (message.goal === true && message.historyStart === true) body.historyStart = true;
-      else if (message.goal === true && message.userStart === true) body.userStart = true;
+      if (message.goal === true && message.historyStart === true) {
+        body.historyStart = true;
+        if (message.historyPageBusy === true) body.historyPageBusy = true;
+        if (message.historySource) {
+          if (!requestedConversation || !await currentConversationDocument(source, requestedConversation))
+            return { ok: false, error: 'stale_document' };
+          body.historySource = message.historySource;
+        }
+        if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
+      } else if (message.goal === true && message.userStart === true) body.userStart = true;
     }
     else if (typeof message.loop === 'boolean') body.loop = message.loop;
     // The conversation, whichever switch moved. Auto-compaction needs it so worker-role policy

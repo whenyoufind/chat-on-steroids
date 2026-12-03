@@ -442,7 +442,30 @@ function notifyGoalChange(change?: GoalChange): void { for (const listener of go
  * genuinely newer replies. A handled row is retained so history never replays on its own;
  * only an explicit later activation may turn that exact tombstone into a fresh pickup.
  */
+/** A user-selected idle page answer is a Goal source, not a fabricated native
+ * message or a fabricated generation in the canonical session transcript. */
+export interface GoalHistorySource {
+  token: string;
+  answer: string;
+  question: string;
+  answerId?: string;
+  questionId?: string;
+}
+
+export function parseGoalHistorySource(value: unknown): GoalHistorySource | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.token !== 'string' || !/^[a-z0-9-]{8,80}$/.test(raw.token) ||
+      typeof raw.answer !== 'string' || !raw.answer.trim() || raw.answer.length > 256_000 ||
+      typeof raw.question !== 'string' || raw.question.length > 256_000) return undefined;
+  const nativeId = (id: unknown) => typeof id === 'string' && /^[\w:-]{1,200}$/.test(id) ? id : undefined;
+  return { token: raw.token, answer: raw.answer, question: raw.question,
+    ...(nativeId(raw.answerId) ? { answerId: nativeId(raw.answerId) } : {}),
+    ...(nativeId(raw.questionId) ? { questionId: nativeId(raw.questionId) } : {}) };
+}
+
 interface GoalReplyObligation {
+  historySource?: GoalHistorySource;
   /** Only the deliberate user activation setter may grant this exemption. */
   explicitActivation?: true;
   /** Exact source turn captured before its silence grant retired. Pro also requires opt-in. */
@@ -518,8 +541,11 @@ export function restoreGoalReplies(snapshot: GoalRepliesSnapshot | null): void {
   goalReplies.clear();
   if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.replies)) return;
   for (const raw of snapshot.replies) {
+    const historySource = parseGoalHistorySource(raw?.historySource);
     if (
       !raw ||
+      (String(raw.turnId).startsWith('g-history-') &&
+        (!historySource || raw.turnId !== `g-history-${historySource.token}` || raw.replyId !== `turn:${raw.turnId}`)) ||
       !/^[0-9a-z-]{8,256}$/i.test(raw.conversationId) ||
       !raw.sessionId ||
       !raw.replyId ||
@@ -536,6 +562,7 @@ export function restoreGoalReplies(snapshot: GoalRepliesSnapshot | null): void {
       sessionId: String(raw.sessionId).slice(0, 200),
       replyId: String(raw.replyId).slice(0, 200),
       turnId: String(raw.turnId).slice(0, 200),
+      ...(historySource && raw.turnId === `g-history-${historySource.token}` ? { historySource } : {}),
       ...(typeof raw.silenceSourceTurnId === 'string' && raw.silenceSourceTurnId ?
         { silenceSourceTurnId: raw.silenceSourceTurnId.slice(0, 200) } : {}),
       ...(Number.isSafeInteger(raw.listenUntil) && raw.listenUntil! > 0 ? { listenUntil: raw.listenUntil } : {}),
@@ -619,7 +646,7 @@ export function pendingGoalReplies(
 ): Array<{ conversationId: string; sessionId: string; replyId: string; acceptedAt: number; pickupAttempts: number; pickupNextAt?: number; pickupStoppedAt?: number }> {
   const owed: Array<{ conversationId: string; sessionId: string; replyId: string; acceptedAt: number; pickupAttempts: number; pickupNextAt?: number; pickupStoppedAt?: number }> = [];
   for (const reply of goalReplies.values()) {
-    if (reply.state !== 'pending' || now - reply.acceptedAt >= GOAL_REPLY_TTL_MS) continue;
+    if (reply.state !== 'pending' || reply.historySource || now - reply.acceptedAt >= GOAL_REPLY_TTL_MS) continue;
     owed.push({
       conversationId: reply.conversationId,
       sessionId: reply.sessionId,
@@ -687,6 +714,7 @@ export async function syncGoalPickupRecoveryNow(conversationId: string, replyId:
 
 /** Freezes Goal eligibility at the durable recorder boundary. */
 export async function acceptGoalReplyNow(input: {
+  historySource?: GoalHistorySource;
   silenceSourceTurnId?: string;
   silencePro?: boolean;
   listenUntil?: number;
@@ -735,6 +763,7 @@ export async function acceptGoalReplyNow(input: {
     sessionId: input.sessionId,
     replyId: input.replyId.slice(0, 200),
     turnId: input.turnId.slice(0, 200),
+    ...(input.historySource ? { historySource: input.historySource } : {}),
     ...(input.silenceSourceTurnId ? { silenceSourceTurnId: input.silenceSourceTurnId.slice(0, 200) } : {}),
     ...(input.silencePro ? { silencePro: true } : {}),
     ...(input.listenUntil ? { listenUntil: input.listenUntil } : {}),
@@ -803,6 +832,8 @@ export async function consumeGoalReplyForInputNow(conversationId: string, sessio
 
 /** Resolve only the exact canonical answer; never infer an alias from the latest turn. */
 export async function goalReplySourceTurn(sessionId: string, turnId: string): Promise<string | undefined> {
+  // A rendered-only selection has no canonical local generation to review or reopen.
+  if (turnId.startsWith('g-history-')) return undefined;
   if (!turnId.startsWith('reply:')) return turnId;
   const events = await readRecentEvents(sessionId, 256, { kinds: ['assistant_message'] });
   return events.find(event => event.kind === 'assistant_message' && event.messageId === turnId.slice(6))?.turnId ?? undefined;
@@ -838,7 +869,15 @@ export async function goalSourceAfterUserStart(sessionId: string, conversationId
 }
 
 /** Older restored automatic debt has no exemption; URL/reply-id prefixes grant none. */
+export function goalHistorySourceFor(sessionId: string, conversationId: string, turnId: string) {
+  const row = goalReplies.get(conversationId);
+  return row?.historySource && row.sessionId === sessionId && row.turnId === turnId &&
+    goalSwitchFor(conversationId).mode === 'goal' && goalArmedFor(conversationId) &&
+    goalPendingReplyFor(conversationId)?.turnId === turnId ? row : null;
+}
+
 export async function loopReplyHasAuthority(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
+  if (turnId.startsWith('g-history-')) return !!goalHistorySourceFor(sessionId, conversationId, turnId);
   if (goalSwitchFor(conversationId).mode !== 'loop') {
     const reply = goalReplies.get(conversationId);
     return goalSourceAfterUserStart(sessionId, conversationId, reply?.turnId === turnId ? reply.silenceSourceTurnId ?? turnId : turnId);
@@ -1610,9 +1649,12 @@ export function retireGoalDraftsFor(conversationId: string): boolean {
  * old row leaves the reply safely retryable but can never let the now-revoked text reach the
  * composer. A later page simply drafts it again from the same durable reply identity.
  */
-export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true, historyStart = false): Promise<boolean> {
+export async function setGoalReplyActiveNow(conversationId: string, active: boolean, current: (silenceSourceTurnId?: string) => boolean = () => true, historyStart = false, historySource?: GoalHistorySource): Promise<boolean> {
   const activationReply = goalReplies.get(conversationId);
-  const silenceSource = (activationReply?.listenUntil ?? 0) <= Date.now() ? activationReply?.silenceSourceTurnId : undefined;
+  // A snapshot can only be armed by its explicit originating history selection.
+  if (activationReply?.historySource && (!historyStart || !historySource)) active = false;
+  const silenceSource = !historySource && (activationReply?.listenUntil ?? 0) <= Date.now() ? activationReply?.silenceSourceTurnId : undefined;
+  let selectedHistory = false;
   const stillCurrent = () => (!silenceSource || goalReplies.get(conversationId) === activationReply) && current(silenceSource);
   // Deliberate On is also meaningful after an unsuccessful answer. No automatic
   // observer may mint this activation: retain the exact ended source in the same
@@ -1626,13 +1668,19 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
     if (!stillCurrent() || control !== goalSwitches.get(conversationId) || !goalArmedFor(conversationId) ||
         (session?.activeTurnId && session.activeTurnId !== silenceSource)) return false;
     if (historyStart && session?.conversationId === conversationId && !session.activeTurnId) {
-      // Explicit history start may recover a stable final recorded while Goal was
-      // off or before the reply ledger existed. Never infer a final from DOM text,
-      // an old reply row, or a synthetic turn id without a canonical message.
+      // Canonical completion remains the preferred source when it is the answer
+      // the page actually selected. If the recorder is missing it, retain the
+      // explicitly selected visible answer separately, never as fake history.
       const final = await readCompletedFinal(session.id, conversationId);
-      const owns = () => stillCurrent() && control === goalSwitches.get(conversationId) && goalArmedFor(conversationId);
+      const owns = () => stillCurrent() && control === goalSwitches.get(conversationId) && goalArmedFor(conversationId) &&
+        goalSwitchFor(conversationId).mode === 'goal';
       if (!owns()) return false;
-      if (final) {
+      const canonical = final && (!historySource || (final.messageId === historySource.answerId &&
+        !activationReply?.historySource));
+      const recordedQuestion = historySource && canonical
+        ? (await readRecentEvents(session.id, 1, { kinds: ['user_message'] })).length > 0 : false;
+      if (!owns()) return false;
+      if (canonical && (!historySource || recordedQuestion || goalObjectiveFor(conversationId))) {
         const previous = goalReplies.get(conversationId);
         if (!previous || previous.replyId !== final.messageId) {
           await acceptGoalReplyNow({ conversationId, sessionId: session.id,
@@ -1640,15 +1688,25 @@ export async function setGoalReplyActiveNow(conversationId: string, active: bool
             eventSeq: final.contentSeq, blocked: false, current: owns });
         }
         if (!owns() || goalReplies.get(conversationId)?.replyId !== final.messageId) return false;
+      } else if (historySource) {
+        const [last] = await readRecentEvents(session.id, 1);
+        if (!owns()) return false;
+        const turnId = `g-history-${historySource.token}`;
+        await acceptGoalReplyNow({ conversationId, sessionId: session.id,
+          replyId: `turn:${turnId}`, turnId, eventSeq: last?.seq ?? 0,
+          historySource, blocked: false, current: owns });
+        if (!owns() || goalReplies.get(conversationId)?.turnId !== turnId) return false;
+        selectedHistory = true;
       }
     }
     const held = goalReplies.get(conversationId);
+    if (held?.historySource && !selectedHistory) return false;
     if (held?.silencePro && !loopAfterTurnFor(conversationId)) return false;
-    if ((end?.kind === 'user_message' || end?.kind === 'turn_start') && (!held || held.eventSeq <= end.seq)) return false;
+    if (!selectedHistory && (end?.kind === 'user_message' || end?.kind === 'turn_start') && (!held || held.eventSeq <= end.seq)) return false;
     // On enables future completion pickup while work is running; it does not
     // resurrect a prior answer's debt or bypass the failed-view listening window.
-    if (end?.kind === 'turn_end' && end.reason === 'thinking_failed' && end.time + 5 * 60_000 > Date.now()) return false;
-    if (session && end?.kind === 'turn_end' && end.turnId &&
+    if (!selectedHistory && end?.kind === 'turn_end' && end.reason === 'thinking_failed' && end.time + 5 * 60_000 > Date.now()) return false;
+    if (!selectedHistory && session && end?.kind === 'turn_end' && end.turnId &&
         (end.outcome === 'stopped' || (end.outcome === 'failed' && end.reason === 'thinking_failed')) &&
         (!held || held.eventSeq < end.seq)) {
       await acceptGoalReplyNow({ conversationId, sessionId: session.id, turnId: end.turnId,
@@ -2256,6 +2314,25 @@ async function run(draft: GoalDraft): Promise<void> {
   if (draft.backend === 'api' && !key && endpoint.kind === 'openrouter') return settle(draft, 'failed', 'no_api_key');
   const messages = await conversationMessages(draft.sessionId);
   if (draft.acknowledged || drafts.get(draft.conversationId) !== draft) return;
+  if (draft.turnId.startsWith('g-history-')) {
+    const history = goalHistorySourceFor(draft.sessionId, draft.conversationId, draft.turnId)?.historySource;
+    if (!history) return settle(draft, 'failed', 'goal_reply_not_pending');
+    const question = clip(history.question, MAX_USER_MESSAGE_CHARS);
+    const answer = clip(history.answer);
+    // Keep recorded context, but ensure the explicit native exchange is its tail
+    // even when the recorder never observed either message.
+    const tail = messages.at(-1), prior = messages.at(-2);
+    if (tail?.role !== 'assistant' || tail.content !== answer ||
+        (question && (prior?.role !== 'user' || prior.content !== question))) {
+      if (question && !(tail?.role === 'user' && tail.content === question))
+        messages.push({ role: 'user', content: question });
+      const selected: ChatMessage = { role: 'assistant', content: answer };
+      finalAnswers.add(selected);
+      messages.push(selected);
+    } else {
+      finalAnswers.add(tail);
+    }
+  }
   // Goal Mode is supposed to continue *the user's objective*. A partially recovered recorder
   // can contain assistant prose without the user row that gave it meaning; treating that as a
   // usable conversation asks the second model to invent what the user wants and can create a

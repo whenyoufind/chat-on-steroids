@@ -70,7 +70,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import type { BridgeStatus, CompanionDiagnostics, CompanionEnvironment, CompanionPageDiagnostics, CompanionTabDiagnostics, CompanionTraceEntry } from '../shared/types.js';
 import { BROWSER_PICKUP_ATTEMPT_LIMIT, BROWSER_PICKUP_BACKOFF_MS, BROWSER_PICKUP_MAX_ATTEMPTS, BROWSER_PICKUP_SLOW_MS, browserPickupDelay, recoveryBusyMs } from '../shared/recovery.js';
-import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, toolCallSummary, unescapeMarkdown,
+import { CHAT_ACTIVE_MS, CHAT_SILENCE_MS, continuationMarkerOf, isReasoningEffort, normalizedToolOutcome, toolCallSummary, unescapeMarkdown, workSequence,
   type ReasoningEffort, type SessionEvent, type SessionOrigin, type StoredText, type ToolCallRecord } from '../shared/session.js';
 import { blockedChatIds, isChatBlocked, chatBlockedAt } from './session/blocked-chats.js';
 export { CHAT_ACTIVE_MS, CHAT_SILENCE_MS } from '../shared/session.js';
@@ -103,6 +103,9 @@ import {
   GOAL_HOLD_TOOLS,
   goalObjectiveFor,
   goalPendingReplyFor,
+  goalHistorySourceFor,
+  parseGoalHistorySource,
+  type GoalHistorySource,
   goalReplySourceTurn,
   goalSourceAfterUserStart,
   confirmGoalUserStartNow,
@@ -3171,7 +3174,7 @@ async function pendingStopCommands(): Promise<Array<{ id: string; conversationId
   return pending;
 }
 /** Switch activation cannot spend a live generation or silence-recovery window. */
-function activateConversationGoalReply(id: string, active: boolean, historyStart = false): Promise<boolean> {
+function activateConversationGoalReply(id: string, active: boolean, historyStart = false, historySource?: GoalHistorySource): Promise<boolean> {
   const grant = activeUntil.get(id);
   const idle = (silenceSourceTurnId?: string) => {
     const live = liveConversations().find(row => row.conversationId === id);
@@ -3179,7 +3182,7 @@ function activateConversationGoalReply(id: string, active: boolean, historyStart
       (!chatIsWorking(id) || (!!silenceSourceTurnId && live?.activeTurnId === silenceSourceTurnId)) &&
       observationWritesInFlight === 0 && (!grant || grant.until <= Date.now());
   };
-  return setGoalReplyActiveNow(id, active, idle, historyStart);
+  return setGoalReplyActiveNow(id, active, idle, historyStart, historySource);
 }
 
 /** Both UIs write the existing objective/switch/ticket authorities in the same order. */
@@ -5649,6 +5652,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return goalJson(res, 409, { error: 'goal_reply_not_pending', retryable: false }, origin);
     if (await goalInputPriority(id, sessionId, turnId))
       return goalJson(res, 409, { error: 'user_input_pending', retryable: true }, origin);
+    if (turnId.startsWith('g-history-') && (!goalHistorySourceFor(sessionId, id, turnId) || body['nativeBusy'] === true))
+      return goalJson(res, 409, { error: 'goal_reply_not_pending', retryable: false }, origin);
     if (body['nativeBusy'] === true) {
       const pro = await extendedSilenceWindowFor(id, sessionId);
       const pending = goalPendingReplyFor(id);
@@ -6013,6 +6018,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     });
     const userStart = scoped && which === 'goal' && goal === true &&
       (body['historyStart'] === true ? 'history' as const : body['userStart'] === true);
+    const historySource = userStart === 'history' && body['historyPageBusy'] !== true
+      ? parseGoalHistorySource(body['historySource']) : undefined;
+    if (userStart === 'history' && body['historySource'] !== undefined && !historySource)
+      return json(res, 400, { error: 'bad_goal_history_source' }, origin);
+    if (historySource && settingsConversation && goalFencedChat(settingsConversation))
+      return json(res, 409, { error: 'goal_worker_chat' }, origin);
+    if (historySource && settingsConversation && getConfig().sessions.record &&
+        !await findSessionByConversation(settingsConversation, { requireUnique: true })) {
+      // A chat opened before CoS was installed need not have a session yet.
+      // Create the session identity, not synthetic transcript messages.
+      await recordChatObservations(settingsConversation, []);
+    }
     const chatSwitch = scoped
       ? await setGoalSwitchNow(settingsConversation as string, which as 'goal' | 'loop', (goal ?? loop) as boolean, undefined, 'the ChatGPT page', userStart)
       : null;
@@ -6047,8 +6064,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // On (including Goal <-> Loop) re-arms the latest stable final under the new mode.
           await activateConversationGoalReply(
             chatId,
-            userStart !== true && chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode)),
-            userStart === 'history'
+            userStart !== true && chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode)) &&
+              !(userStart === 'history' && body['historyPageBusy'] === true),
+            userStart === 'history',
+            historySource
           );
           forgetGoalWatch(chatId);
         } catch (err) {
@@ -9069,7 +9088,19 @@ async function chatStillWorking(conversationId: string, turnId: string, sessionI
   }
   if (pro && turnId.startsWith('g-silence-') && !loopAfterTurnFor(conversationId)) return true;
   if (turnId.startsWith('g-silence-') && await silenceContinuationAllowed(conversationId, sessionId)) return false;
-  if (!await readCompletedFinal(sessionId, conversationId, turnId)) return true;
+  if (turnId.startsWith('g-history-')) {
+    const selected = goalHistorySourceFor(sessionId, conversationId, turnId);
+    const session = await getSession(sessionId);
+    if (!selected || session?.conversationId !== conversationId || session.activeTurnId) return true;
+    const [newer] = await readRecentEvents(sessionId, 1, {
+      kinds: ['user_message', 'assistant_message', 'turn_start', 'turn_end', 'tool_call', 'page_tool'],
+      acceptEvent: event => workSequence(event) > selected.eventSeq &&
+        !(event.kind === 'user_message' && event.messageId === selected.historySource?.questionId) &&
+        !(event.kind === 'assistant_message' && (event.messageId === selected.historySource?.answerId ||
+          event.providerMessageId === selected.historySource?.answerId))
+    });
+    if (newer || goalHistorySourceFor(sessionId, conversationId, turnId) !== selected) return true;
+  } else if (!await readCompletedFinal(sessionId, conversationId, turnId)) return true;
   // Evidence may have changed while the durable tail was read.
   return runningToolCalls(conversationId) > 0 || chatIsWorking(conversationId) ||
     lastAttributedCallAt.get(conversationId) !== last;

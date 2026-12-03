@@ -792,6 +792,35 @@ var CLF_DOM = (() => {
     }, []);
   }
 
+  /** Read public native prose for an explicit, idle Goal history selection.
+   * This is not a canonical transcript observation: a rendered answer may have
+   * no native message id. Never include tool rows or our own rendered stream.
+   */
+  function goalHistoryText(turn) {
+    return safe(() => {
+      if (!turn || !['assistant', 'user'].includes(turn.role)) return null;
+      const excluded = `${OWN_SURFACES},[data-interrupted],${TOOL},[hidden],[aria-hidden="true"],[inert]`;
+      const selector = turn.role === 'assistant'
+        ? '.markdown,[data-markdown-text-style="assistant-message"]'
+        : '.whitespace-pre-wrap';
+      const parts = turnNodes(turn).flatMap(node => [
+        ...(node.matches?.(selector) ? [node] : []), ...node.querySelectorAll(selector)
+      ]).filter(node => !node.closest(excluded) && !node.closest('[contenteditable]') &&
+        (turn.role !== 'assistant' || !node.closest('[data-message-author-role="user"],[data-content-search-unit-key$=":user"]')));
+      const roots = [...new Set(parts)].filter(node => !parts.some(other => other !== node && other.contains(node)));
+      const last = roots.at(-1);
+      if (!last) return null;
+      const holder = last.closest('[data-message-id],[data-chatgpt-selection-message-id],[data-chatgpt-search-message-ids]');
+      const listed = (holder?.getAttribute('data-chatgpt-search-message-ids') || '').trim().split(/\s+/).filter(Boolean);
+      const id = holder?.getAttribute('data-message-id') || holder?.getAttribute('data-chatgpt-selection-message-id') ||
+        (listed.length === 1 ? listed[0] : null);
+      const selected = holder && id ? roots.filter(node => holder.contains(node)) : [last];
+      const value = selected.map(node => turn.role === 'user' ? authoredText(node) : text(node)).filter(Boolean).join('\n\n');
+      if (!value || transportFailure(value)) return null;
+      return { id: id && /^[\w:-]{1,200}$/.test(id) ? id : null, text: value };
+    }, null);
+  }
+
   /**
    * The messages of exactly one turn.
    *
@@ -4682,6 +4711,7 @@ var CLF_DOM = (() => {
     messages,
     firstQuestionPending,
     messagesIn,
+    goalHistoryText,
     sectionSignature,
     generating,
     approvalWaiting,

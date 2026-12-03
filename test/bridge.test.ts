@@ -18566,6 +18566,56 @@ describe('the goal loop over the bridge', () => {
     expect(goalPendingReplyFor(chat)).toMatchObject({ replyId: 'old-answer', turnId: 'old-turn' });
   });
 
+  it('drafts Goal from a visible idle answer when the local transcript has no messages', async () => {
+    await pair();
+    const chat = randomUUID();
+    const goal = await import('../src/main/goal.js');
+    const historySource = { token: 'fixture-idle-123', answer: 'The parser still has two failing tests.', question: 'Finish the parser.' };
+    const turnId = 'g-history-' + historySource.token;
+    const switched = await request('POST', '/settings', { body: { conversationId: chat, goal: true, historyStart: true, historySource } });
+    expect(switched.status).toBe(200);
+    expect(switched.body.goal.historyStartStatus).toBe('started');
+    const session = await findSessionByConversation(chat);
+    expect(session).not.toBeNull();
+    expect(await sessionStoreModule.readCompletedFinal(session!.id, chat)).toBeNull();
+    expect(goal.goalHistorySourceFor(session!.id, chat, turnId)?.historySource).toEqual(historySource);
+    expect(goalPendingReplyFor(chat)?.turnId).toBe(turnId);
+    let providerBody = '';
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      providerBody = String(init.body);
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ action: 'continue', reply: 'Fix the remaining tests' }) } }] });
+    }) as never;
+    try {
+      const draft = await request('POST', '/goal/draft', { body: { conversationId: chat, turnId } });
+      expect(draft.status).toBe(200);
+      let feed: any;
+      for (let i = 0; i < 200; i++) {
+        feed = await request('GET', '/activity?conversationId=' + chat);
+        if (feed.body.goal?.draft?.stage === 'ready') break;
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      expect(feed.body.goal.draft.reply).toBe(humanReply('Fix the remaining tests'));
+      expect(providerBody).toContain(historySource.answer);
+      expect(providerBody).toContain(historySource.question);
+      await request('POST', '/goal/ack', { body: { conversationId: chat, token: draft.body.goal.token } });
+      expect(goalPendingReplyFor(chat)).toBeNull();
+    } finally { globalThis.fetch = realFetch; }
+  });
+
+  it('does not rearm the old answer while the native page is generating', async () => {
+    await pair();
+    const chat = randomUUID();
+    await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time: Date.now() - 1000, text: 'Task', messageId: 'busy-question' }
+    ] } });
+    await recordFinalForTest(chat, 'old-turn');
+    const switched = await request('POST', '/settings', { body: { conversationId: chat, goal: true, historyStart: true, historyPageBusy: true } });
+    expect(switched.status).toBe(200);
+    expect(switched.body.goal.historyStartStatus).toBe('waiting');
+    expect(goalPendingReplyFor(chat)).toBeNull();
+  });
+
   it('switches an existing Goal explicitly between native prompt and history start', async () => {
     await pair();
     const chat = randomUUID();
