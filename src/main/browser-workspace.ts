@@ -7,7 +7,10 @@ import { MAX_TASK_REQUEST_CHARS } from '../shared/task-progress.js';
 import { currentRunId, swarmState } from './agents.js';
 import { approveFolder, revokeFolder } from './approved-folders.js';
 import { getConfig, updateConfig } from './config.js';
-import { draftTaskPlan } from './goal.js';
+import { draftTaskPlan, retireGoalDrafts } from './goal.js';
+import { getChatModels } from './chat-models.js';
+import { REASONING_EFFORTS } from '../shared/session.js';
+import { DEFAULT_HELPER_CHAT_MODEL } from '../shared/chat-models.js';
 import { cancelInput, enqueueInput, inputArgs, listInputs } from './session/input.js';
 import { isChatBlocked } from './session/blocked-chats.js';
 import { findSessionByConversation } from './session/store.js';
@@ -24,26 +27,56 @@ export function enableNodeWorkspaceSettings(connectionState: () => string): void
 const workerSettings = z.strictObject({
   maxWorkers: z.number().int().min(1).max(8),
   globalMaxWorkers: z.number().int().min(0).max(64),
+  chatsAtOnce: z.number().int().min(0).max(10),
+  defaultModel: z.string().trim().max(80),
+  defaultReasoning: z.enum(['', ...REASONING_EFFORTS]),
   wakePrimeOnWorkerFinish: z.boolean(),
   waitForSubAgents: z.boolean(),
   recoverAgentTabs: z.boolean(),
   archiveWorkerChats: z.boolean(),
-  autoWorktrees: z.boolean()
-});
+  autoWorktrees: z.boolean(),
+  defaultChatModel: z.string().trim().max(80),
+  defaultChatReasoning: z.enum(['', ...REASONING_EFFORTS]),
+  autoContinue: z.boolean(),
+  rotateTurnMinutes: z.number().int().min(0).max(120),
+  rotateStopFallback: z.boolean(),
+  autoSelectSkills: z.boolean(),
+  planBackend: z.enum(['chatgpt', 'api']),
+  goalBackend: z.enum(['chatgpt', 'api', 'templates']),
+  loopBackend: z.enum(['chatgpt', 'api']),
+  helperModel: z.string().trim().min(1).max(80),
+  helperReasoning: z.enum(REASONING_EFFORTS),
+  reviewerModel: z.string().trim().max(80)
+}).partial();
 
 function nodeSettingsView() {
   if (!nodeConnectionState) return {};
-  const agents = getConfig().multiAgent;
+  const { multiAgent: agents, ui, goal } = getConfig();
   return { nodeSettings: {
     connectionState: nodeConnectionState(),
     maxWorkers: agents.maxWorkers,
     globalMaxWorkers: agents.globalMaxWorkers ?? 0,
+    chatsAtOnce: agents.chatsAtOnce ?? 0,
+    defaultModel: agents.defaultModel ?? '',
+    defaultReasoning: agents.defaultReasoning ?? '',
     wakePrimeOnWorkerFinish: agents.wakePrimeOnWorkerFinish === true,
     waitForSubAgents: agents.waitForSubAgents === true,
     recoverAgentTabs: agents.recoverAgentTabs === true,
     archiveWorkerChats: agents.archiveWorkerChats === true,
-    autoWorktrees: agents.autoWorktrees === true
-  } };
+    autoWorktrees: agents.autoWorktrees === true,
+    defaultChatModel: ui.defaultChatModel ?? '',
+    defaultChatReasoning: ui.defaultChatReasoning ?? '',
+    autoContinue: ui.autoContinue !== false,
+    rotateTurnMinutes: ui.rotateTurnMinutes ?? 30,
+    rotateStopFallback: ui.rotateStopFallback !== false,
+    autoSelectSkills: ui.autoSelectSkills === true,
+    planBackend: ui.planBackend ?? 'chatgpt',
+    goalBackend: goal.backend ?? 'chatgpt',
+    loopBackend: goal.loopBackend ?? 'chatgpt',
+    helperModel: goal.helperModel ?? DEFAULT_HELPER_CHAT_MODEL,
+    helperReasoning: goal.helperReasoning ?? 'high',
+    reviewerModel: goal.reviewerModel ?? ''
+  }, agentSettingsMeta: { multiAgentEnabled: agents.enabled, models: getChatModels().models } };
 }
 
 export function browserWorkspaceAvailable(): boolean {
@@ -106,7 +139,32 @@ export async function browserWorkspacePermissions(raw: unknown): Promise<{ statu
       await revokeFolder(request.name, request.path);
     } else if (request.action === 'settings') {
       if (!nodeConnectionState) return { status: 404, body: { error: 'node_settings_unavailable' } };
-      await updateConfig(config => ({ ...config, multiAgent: { ...config.multiAgent, ...request.settings } }));
+      const { defaultChatModel, defaultChatReasoning, autoContinue, rotateTurnMinutes, rotateStopFallback,
+        autoSelectSkills, planBackend, goalBackend, loopBackend, helperModel, helperReasoning, reviewerModel,
+        ...agentPatch } = request.settings;
+      // A settings form can stay open while other windows write config. Apply only changed fields
+      // inside the existing durable mutation queue; never replace the whole config or expose secrets.
+      await updateConfig(config => ({ ...config,
+        multiAgent: { ...config.multiAgent, ...agentPatch },
+        ui: { ...config.ui,
+          ...(defaultChatModel !== undefined ? { defaultChatModel: defaultChatModel || undefined } : {}),
+          ...(defaultChatReasoning !== undefined ? { defaultChatReasoning: defaultChatReasoning || undefined } : {}),
+          ...(autoContinue !== undefined ? { autoContinue } : {}),
+          ...(rotateTurnMinutes !== undefined ? { rotateTurnMinutes } : {}),
+          ...(rotateStopFallback !== undefined ? { rotateStopFallback } : {}),
+          ...(autoSelectSkills !== undefined ? { autoSelectSkills } : {}),
+          ...(planBackend !== undefined ? { planBackend } : {}) },
+        goal: { ...config.goal,
+          ...(goalBackend !== undefined ? { backend: goalBackend } : {}),
+          ...(loopBackend !== undefined ? { loopBackend } : {}),
+          ...(helperModel !== undefined ? { helperModel } : {}),
+          ...(helperReasoning !== undefined ? { helperReasoning } : {}),
+          ...(reviewerModel !== undefined ? { reviewerModel } : {}) }
+      }), (next, previous) => {
+        if (next.goal.backend !== previous.goal.backend || next.goal.loopBackend !== previous.goal.loopBackend ||
+            next.goal.helperModel !== previous.goal.helperModel || next.goal.helperReasoning !== previous.goal.helperReasoning)
+          retireGoalDrafts();
+      });
     }
     return { status: 200, body: { roots: getConfig().roots.map(({ name, path }) => ({ name, path })), ...nodeSettingsView() } };
   } catch (error) {

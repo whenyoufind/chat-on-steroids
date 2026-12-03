@@ -281,6 +281,7 @@ async function harness(
   window.chrome = {
     runtime: {
       id: 'clf-extension-id',
+      getURL: (path: string) => 'moz-extension://clf-extension-id/' + path,
       async sendMessage(message: Record<string, any>) {
         sent.push(message);
         // The durable pre-Send fence. Most tests are not about it and get a permissive
@@ -24493,7 +24494,7 @@ describe('the goal loop', () => {
    * said yet, so the goal is the entire request. Sending the message this produces is what
    * makes ChatGPT issue the id the goal is finally saved against.
    */
-  it('does not attach an unsent New Chat goal to an existing chat opened while generation is in flight', async () => {
+  it('does not attach an unsent New Chat loop to an existing chat opened while generation is in flight', async () => {
     let releaseGoal!: (value: unknown) => void;
     const heldGoal = new Promise<unknown>((resolve) => {
       releaseGoal = resolve;
@@ -24511,7 +24512,7 @@ describe('the goal loop', () => {
     await live.hook.pullActivity();
     live.hook.injectControl();
     live.hook.toggleMenu();
-    (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
+    (live.document.querySelector('.clf-menu-goal-link[data-clf-goal-mode="loop"]') as HTMLButtonElement).click();
     const box = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
     box.value = 'finish the parser migration';
     box.dispatchEvent(new live.window.Event('input', { bubbles: true }));
@@ -24561,7 +24562,7 @@ describe('the goal loop', () => {
     live.hook.injectControl(); live.hook.toggleMenu();
     (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
     const box = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
-    box.value = 'Review the bridge'; box.dispatchEvent(new live.window.Event('input', { bubbles: true }));
+    box.value = opening; box.dispatchEvent(new live.window.Event('input', { bubbles: true }));
     (live.document.querySelector('.clf-menu-goal-save') as HTMLButtonElement).click();
     await settle(100);
     expect(clicks).toBe(1);
@@ -24577,9 +24578,50 @@ describe('the goal loop', () => {
         rawText: matches ? opening : 'An unrelated question in another chat' }] } }]);
     await settle(100); live.hook.observe(); await settle();
     expect(live.sent.filter(message => message.type === 'goal_objective')).toEqual(matches && !navigate ? [
-      expect.objectContaining({ conversationId: CHAT, text: 'Review the bridge', mode: 'goal' })
+      expect.objectContaining({ conversationId: CHAT, text: opening, mode: 'goal' })
     ] : []);
     expect(clicks).toBe(1);
+  });
+
+  it('mounts account settings exactly once and removes them on route changes', async () => {
+    live = await harness('https://chatgpt.com/settings/account', {});
+    live.hook.observe();
+    const panel = live.document.querySelector('.clf-account-settings');
+    expect(panel?.querySelector('iframe')?.getAttribute('src')).toBe('moz-extension://clf-extension-id/workspace-permissions.html?account=1');
+    live.hook.observe();
+    expect(live.document.querySelectorAll('.clf-account-settings')).toHaveLength(1);
+    live.window.history.replaceState({}, '', '/settings/general');
+    live.hook.observe();
+    expect(live.document.querySelector('.clf-account-settings')).toBeNull();
+  });
+
+  it('starts a specific Goal in an existing chat with the user text rather than a helper draft', async () => {
+    live = await harness(`https://chatgpt.com/c/${CHAT}`, {
+      ...goalReplies(),
+      goal_objective: message => ({ ok: true, data: { objective: message.text, enabled: true, mode: 'goal' } })
+    });
+    const prior = assistantTurn(live.document, 'prior-turn', []);
+    prose(live.document, prior, 'prior-answer', 'An existing assistant answer');
+    await live.hook.pullActivity();
+    live.hook.observe();
+    await settle();
+    const sends = watchSend(live.document);
+    live.document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+      startGenerating(live!.document, { send: false });
+    });
+    live.hook.injectControl(); live.hook.toggleMenu();
+    (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
+    const box = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
+    box.value = 'Implement the new goal exactly';
+    box.dispatchEvent(new live.window.Event('input', { bubbles: true }));
+    (live.document.querySelector('.clf-menu-goal-save') as HTMLButtonElement).click();
+    await settle(800);
+    expect(live.sent.filter(message => message.type === 'goal_objective')).toMatchObject([
+      { conversationId: CHAT, text: 'Implement the new goal exactly', mode: 'goal', userStart: true }
+    ]);
+    expect(live.sent.filter(message => message.type === 'goal_draft')).toEqual([]);
+    expect(composerText(live.document)).toBe('Implement the new goal exactly');
+    expect(sends()).toBe(1);
   });
 
   it('opens a New Chat on a goal, and writes its first message', async () => {
@@ -24620,8 +24662,7 @@ describe('the goal loop', () => {
     await settle(800);
 
     const asked = live.sent.filter((message) => message.type === 'goal_open');
-    expect(asked).toHaveLength(1);
-    expect(asked[0]).toMatchObject({ text: 'rewrite the parser in rust' });
+    expect(asked).toHaveLength(0);
     expect(composerText(live.document)).toBe('rewrite the parser in rust');
     expect(sends()).toBe(1);
 
@@ -24677,7 +24718,7 @@ describe('the goal loop', () => {
     }) as typeof held.window.setTimeout;
     live.hook.injectControl();
     live.hook.toggleMenu();
-    (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
+    (live.document.querySelector('.clf-menu-goal-link[data-clf-goal-mode="loop"]') as HTMLButtonElement).click();
     const box = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
     box.value = 'rewrite the parser in rust';
     box.dispatchEvent(new live.window.Event('input', { bubbles: true }));
@@ -24729,7 +24770,7 @@ describe('the goal loop', () => {
     }) as typeof held.window.setTimeout;
     live.hook.injectControl();
     live.hook.toggleMenu();
-    (live.document.querySelector('.clf-menu-goal-link') as HTMLButtonElement).click();
+    (live.document.querySelector('.clf-menu-goal-link[data-clf-goal-mode="loop"]') as HTMLButtonElement).click();
     const box = live.document.querySelector('[data-clf-goal-input]') as HTMLTextAreaElement;
     box.value = 'build the city';
     box.dispatchEvent(new live.window.Event('input', { bubbles: true }));

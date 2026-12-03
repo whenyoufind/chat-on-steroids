@@ -4885,19 +4885,41 @@ const HANDLERS = {
   async workspace_permissions_open(_message, sender, source) {
     if (!ownsDocument(source) || sender.frameId !== 0 || !isChatGptUrl(sender.url) || globalThis.__cosBrowserWorker)
       return { ok: false, error: 'wrong_workspace_document' };
-    const url = chrome.runtime.getURL('workspace-permissions.html');
+    const url = 'https://chatgpt.com/settings/account';
     const tabs = await chrome.tabs.query({});
     if (!ownsDocument(source) || !tabs.some(tab => tab.id === source.tab && !tab.pendingUrl && isChatGptUrl(tab.url)))
       return { ok: false, error: 'stale_document' };
-    const existing = tabs.find(tab => tab.url === url);
-    if (existing?.windowId !== undefined) await chrome.windows.update(existing.windowId, { focused: true });
-    else await chrome.windows.create({ url, type: 'popup', width: 580, height: 460 });
+    // Gecko's popup-window creation is not needed for this route. Keep the current chat
+    // and its worker state intact and open settings in an ordinary tab in the same window.
+    const owner = tabs.find(tab => tab.id === source.tab);
+    const existing = tabs.find(tab => tab.url === url && tab.windowId === owner?.windowId && !tab.pendingUrl);
+    if (existing?.id !== undefined) await chrome.tabs.update(existing.id, { active: true });
+    else await chrome.tabs.create({ url, ...(Number.isInteger(owner?.windowId) ? { windowId: owner.windowId } : {}), active: true });
     return { ok: true };
   },
   async workspace_permissions(message, sender) {
     const url = chrome.runtime.getURL('workspace-permissions.html');
-    if (sender.frameId !== 0 || sender.url !== url || sender.tab?.url !== url || globalThis.__cosBrowserWorker)
-      return { ok: false, error: 'wrong_workspace_document' };
+    const accountUrl = 'https://chatgpt.com/settings/account';
+    if (globalThis.__cosBrowserWorker) return { ok: false, error: 'wrong_workspace_document' };
+    const standalone = sender.frameId === 0 && sender.url === url && sender.tab?.url === url;
+    const embedded = sender.frameId > 0 && sender.url === url + '?account=1' && sender.tab?.url === accountUrl;
+    if (!standalone && !embedded) return { ok: false, error: 'wrong_workspace_document' };
+    // The account iframe may change only the operational settings schema. Local folder grants
+    // and revocation still require the top-level, extension-origin permissions document.
+    if (embedded) {
+      if (!['list', 'settings'].includes(message.action)) return { ok: false, error: 'wrong_workspace_document' };
+      const tab = tabId(sender);
+      if (tab === null) return { ok: false, error: 'wrong_workspace_document' };
+      const current = async () => {
+        const live = await chrome.tabs.get(tab).catch(() => null);
+        return live?.url === accountUrl && !live.pendingUrl;
+      };
+      if (!await current()) return { ok: false, error: 'stale_document' };
+      const result = await callWorkspace(message.action, null, message.action === 'settings' ? { settings: message.settings } : {});
+      if (!await current()) return { ok: false, error: 'stale_document' };
+      // Do not deliver machine-local paths into an embedded settings surface.
+      return result.ok && result.data ? { ...result, data: { ...result.data, roots: [] } } : result;
+    }
     const { action, name, path, settings } = message;
     if (action === 'list') return callWorkspace(action, null);
     if (action === 'approve') return callWorkspace(action, null, { path });
@@ -5700,7 +5722,8 @@ const HANDLERS = {
     if (!ownsDocument(source)) return { ok: false, error: 'stale_document' };
     const result = await call('/goal/objective', {
       method: 'POST',
-      body: JSON.stringify({ conversationId, text: String(message.text || ''), ...goalMode(message) })
+      body: JSON.stringify({ conversationId, text: String(message.text || ''), ...goalMode(message),
+        ...(message.userStart === true && message.mode === 'goal' ? { userStart: true } : {}) })
     });
     return ownsDocument(source) ? result : { ok: false, error: 'stale_document' };
   },
@@ -5757,7 +5780,10 @@ const HANDLERS = {
     if (typeof message.loopAfterTurn === 'boolean') body.loopAfterTurn = message.loopAfterTurn;
     // Goal and Loop are one setting behind two switches, and the app refuses a body carrying
     // both. Pass through whichever one the sheet actually moved.
-    if (typeof message.goal === 'boolean') body.goal = message.goal;
+    if (typeof message.goal === 'boolean') {
+      body.goal = message.goal;
+      if (message.goal === true && message.userStart === true) body.userStart = true;
+    }
     else if (typeof message.loop === 'boolean') body.loop = message.loop;
     // The conversation, whichever switch moved. Auto-compaction needs it so worker-role policy
     // is enforced in the app; Goal and Loop need it because they are now that chat's own setting,

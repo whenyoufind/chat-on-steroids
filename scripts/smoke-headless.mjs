@@ -103,12 +103,22 @@ try {
   assert.equal(connectionState, 'connected');
   assert.equal(settings.waitForSubAgents, true);
   assert.equal(settings.wakePrimeOnWorkerFinish, true);
-  const changed = { ...settings, maxWorkers: 5, waitForSubAgents: false, wakePrimeOnWorkerFinish: false };
+  const changed = { ...settings, maxWorkers: 5, waitForSubAgents: false, wakePrimeOnWorkerFinish: false,
+    defaultReasoning: 'high', chatsAtOnce: 3, rotateTurnMinutes: 45, autoContinue: false, planBackend: 'chatgpt' };
   assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: { ...changed, maxWorkers: 999 } }, token)).status, 400);
   assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: changed })).status, 401);
   const saved = await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: changed }, token);
   assert.equal(saved.status, 200);
   assert.equal(saved.body.nodeSettings.maxWorkers, 5);
+  assert.equal(saved.body.nodeSettings.defaultReasoning, 'high');
+  assert.equal(saved.body.nodeSettings.chatsAtOnce, 3);
+  assert.equal(saved.body.nodeSettings.rotateTurnMinutes, 45);
+  assert.equal(saved.body.nodeSettings.autoContinue, false);
+  const patch = await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: { archiveWorkerChats: true } }, token);
+  assert.equal(patch.status, 200);
+  assert.equal(patch.body.nodeSettings.maxWorkers, 5);
+  assert.equal(patch.body.nodeSettings.archiveWorkerChats, true);
+  assert.equal((await bridgeCall(first.bridge, '/workspace-permissions', { action: 'settings', key, settings: { capabilities: { shell: true } } }, token)).status, 400);
   assert.equal(saved.body.nodeSettings.waitForSubAgents, true);
   assert.equal(saved.body.nodeSettings.wakePrimeOnWorkerFinish, true);
   const tools = await mcp(first.url, 'tools/list');
@@ -129,6 +139,10 @@ try {
   const restored = await bridgeCall(second.bridge, '/workspace-permissions', { action: 'list', key }, token);
   assert.equal(restored.status, 200);
   assert.equal(restored.body.nodeSettings.maxWorkers, 5);
+  assert.equal(restored.body.nodeSettings.defaultReasoning, 'high');
+  assert.equal(restored.body.nodeSettings.chatsAtOnce, 3);
+  assert.equal(restored.body.nodeSettings.rotateTurnMinutes, 45);
+  assert.equal(restored.body.nodeSettings.archiveWorkerChats, true);
   assert.equal(restored.body.nodeSettings.waitForSubAgents, true);
   assert.equal(restored.body.nodeSettings.wakePrimeOnWorkerFinish, true);
   await stop();

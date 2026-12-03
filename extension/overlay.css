@@ -1586,3 +1586,14 @@
   font-size: .75rem;
 }
 .clf-menu-row > input[data-clf-workspace-enabled] { margin-inline: .25rem; }
+
+/* Account-only operational settings. The iframe owns the bridge and never exposes its key. */
+.clf-account-settings {
+  position: fixed; right: 12px; bottom: 12px; z-index: 2147483000;
+  width: min(440px, calc(100vw - 24px)); max-height: calc(100dvh - 24px);
+  overflow: auto; border: 1px solid var(--border-medium, #8888); border-radius: 12px;
+  background: var(--main-surface-primary, Canvas); color: var(--text-primary, CanvasText);
+  box-shadow: 0 8px 32px #0003;
+}
+.clf-account-settings summary { cursor: pointer; padding: 12px; font-weight: 600; }
+.clf-account-settings iframe { display: block; width: 100%; height: min(700px, 72dvh); border: 0; }

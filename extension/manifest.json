@@ -85,7 +85,7 @@
     }
   ],
   "web_accessible_resources": [{
-    "resources": ["workspace.html"],
+    "resources": ["workspace.html", "workspace-permissions.html"],
     "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"]
   }],
   "icons": {

@@ -104,6 +104,7 @@ import {
   goalObjectiveFor,
   goalPendingReplyFor,
   goalReplySourceTurn,
+  goalSourceAfterUserStart,
   consumeGoalReplyForInputNow,
   goalSwitchFor,
   goalViewFor, goalOutcomeFor,
@@ -3146,7 +3147,7 @@ function activateConversationGoalReply(id: string, active: boolean): Promise<boo
 
 /** Both UIs write the existing objective/switch/ticket authorities in the same order. */
 async function saveConversationObjective(id: string, text: string, named: 'goal' | 'loop' | null,
-  assertCurrent: () => Promise<void> = async () => undefined, from = 'the ChatGPT page') {
+  assertCurrent: () => Promise<void> = async () => undefined, from = 'the ChatGPT page', userStart = false) {
   await assertCurrent();
   if (goalWorkerChat(id)) throw new Error('goal_worker_chat');
   if (text.trim() && await conversationWasSuperseded(id)) throw new Error('conversation_superseded');
@@ -3157,7 +3158,7 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
     const on = text.trim().length > 0;
     const which = on ? named : held.enabled ? held.mode : named;
     await assertCurrent();
-    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`); }
+    try { chatSwitch = await setGoalSwitchNow(id, which, on, undefined, `${from} (objective saved)`, userStart && on && which === 'goal'); }
     catch { throw new Error('goal_switch_not_durable'); }
   }
   await assertCurrent();
@@ -3165,7 +3166,7 @@ async function saveConversationObjective(id: string, text: string, named: 'goal'
   await assertCurrent();
   try {
     await activateConversationGoalReply(id,
-      goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id)));
+      !userStart && goalActiveFor(id) && getConfig().sessions.record && await goalKeyPresent(goalModeFor(id)));
     forgetGoalWatch(id);
   } catch { throw new Error('goal_ticket_not_durable'); }
   notifyBrowserActivity(id);
@@ -5572,6 +5573,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         origin
       );
     }
+    if (goalModeFor(id) === 'goal' && !await goalSourceAfterUserStart(sessionId, id,
+        goalPendingReplyFor(id)?.turnId === turnId ? goalPendingReplyFor(id)?.silenceSourceTurnId ?? turnId : turnId))
+      return goalJson(res, 409, { error: 'goal_reply_not_pending', retryable: false }, origin);
     if (await goalInputPriority(id, sessionId, turnId))
       return goalJson(res, 409, { error: 'user_input_pending', retryable: true }, origin);
     if (body['nativeBusy'] === true) {
@@ -5752,7 +5756,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (!id) return goalJson(res, 400, { error: 'bad_conversation_id' }, origin);
     const text = typeof body['text'] === 'string' ? body['text'] : '';
     const named = body['mode'] === 'goal' || body['mode'] === 'loop' ? body['mode'] : null;
-    try { return goalJson(res, 200, await saveConversationObjective(id, text, named), origin); }
+    try { return goalJson(res, 200, await saveConversationObjective(id, text, named, undefined, undefined, body['userStart'] === true && named === 'goal'), origin); }
     catch (error) {
       const reason = error instanceof Error ? error.message : 'goal_objective_not_durable';
       const refused = ['goal_worker_chat', 'conversation_superseded', 'chat_blocked'].includes(reason);
@@ -5921,8 +5925,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         goal: scoped ? config.goal : applyGoalSwitch(config.goal, which, goal ?? loop)
       };
     });
+    const userStart = scoped && which === 'goal' && goal === true && body['userStart'] === true;
     const chatSwitch = scoped
-      ? await setGoalSwitchNow(settingsConversation as string, which as 'goal' | 'loop', (goal ?? loop) as boolean, undefined, 'the ChatGPT page')
+      ? await setGoalSwitchNow(settingsConversation as string, which as 'goal' | 'loop', (goal ?? loop) as boolean, undefined, 'the ChatGPT page', userStart)
       : null;
     if (auto === false) {
       try {
@@ -5955,7 +5960,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           // On (including Goal <-> Loop) re-arms the latest stable final under the new mode.
           await activateConversationGoalReply(
             chatId,
-            chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode))
+            !userStart && chatSwitch.enabled && getConfig().sessions.record && (await goalKeyPresent(chatSwitch.mode))
           );
           forgetGoalWatch(chatId);
         } catch (err) {

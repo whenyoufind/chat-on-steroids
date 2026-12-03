@@ -47,3 +47,11 @@ li small { display: block; margin-top: .25rem; }
   border-radius: .45rem;
 }
 #empty { margin: 0; }
+
+#workerFields, #agentFields, #goalFields { display: grid; gap: .55rem; min-width: 0; }
+#agentFields, #goalFields { border-top: 1px solid GrayText; padding-top: .75rem; }
+#workerFields label, #agentFields label, #goalFields label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+#workerFields label:has(input:not([type=checkbox])), #agentFields label:has(input:not([type=checkbox])), #goalFields label:has(input:not([type=checkbox])),
+#workerFields label:has(select), #agentFields label:has(select), #goalFields label:has(select) { display: grid; }
+select, input[type=text], input[type=number] { font: inherit; color: inherit; background: Field; border: 1px solid GrayText; border-radius: .4rem; padding: .3rem; max-width: 100%; }
+#completionPolicy, #agentStatus, #permissionsLinkRow { margin: 0; font-size: .9rem; }

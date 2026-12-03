@@ -2912,6 +2912,7 @@
     return performance.now() - routeArrival.at;
   }
   function observe() {
+    syncAccountSettings();
     routeAge();
     // This duplicate source document is only the native Project entry point. Its transcript
     // belongs to A's original recorder; do not adopt it while preparing the fresh composer.
@@ -8611,6 +8612,35 @@
    *
    * Built once and re-filled, so an open sheet survives the polls happening underneath it.
    */
+  // Extension-owned settings keep the workspace key and bridge RPCs outside the ChatGPT DOM.
+  // Reconcile on the existing SPA observer, including route changes and detached dialogs.
+  let accountSettingsPanel = null;
+  function syncAccountSettings() {
+    const wanted = location.origin === 'https://chatgpt.com' && location.pathname === '/settings/account' &&
+      !location.search && !location.hash && document.body;
+    if (!wanted) {
+      accountSettingsPanel?.remove();
+      accountSettingsPanel = null;
+      return;
+    }
+    if (accountSettingsPanel?.isConnected) return;
+    const host = document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]') || document.body;
+    const panel = document.createElement('section');
+    panel.className = 'clf-account-settings';
+    panel.setAttribute('aria-label', 'Chat On Steroids');
+    const heading = document.createElement('details');
+    heading.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = 'Chat On Steroids · ' + t('content_settings_aria', 'Settings');
+    const frame = document.createElement('iframe');
+    frame.title = 'Chat On Steroids settings';
+    frame.src = chrome.runtime.getURL('workspace-permissions.html') + '?account=1';
+    heading.append(summary, frame);
+    panel.append(heading);
+    host.append(panel);
+    accountSettingsPanel = panel;
+  }
+
   let workspaceAvailable = false;
   let workspaceSupported = false;
   let workspaceComposerEnabled = false;
@@ -8788,7 +8818,8 @@
       const reply = await ask({
         type: 'settings_set',
         ...(conversationId ? { conversationId } : {}),
-        [key]: on
+        [key]: on,
+        ...(key === 'goal' && on && conversationId ? { userStart: true } : {})
       });
       if (reply && reply.ok === true && reply.data) {
         context = readContext(reply.data.context) || context;
@@ -8879,11 +8910,9 @@
   /**
    * Saves this chat's goal and, if it can, starts on it immediately.
    *
-   * "Immediately" is the point of the feature. Somebody who has just written down where a
-   * chat has to get to should not then have to write its first message as well, and in a
-   * chat already under way they should not have to wait for a turn that may never come. So
-   * saving is also a start signal, and the two shapes it takes are the two shapes a chat can
-   * be in: one that ChatGPT has named, and one that it has not.
+   * Goal sends the user's objective as the first question, not a helper-generated prompt
+   * based on previous history. Loop retains the explicit helper-driven start. Saving is
+   * a start signal in both a named chat and a New Chat.
    *
    * `mode` travels with the text, all the way to the durable per-chat switch the app writes
    * before it stores the goal. It is not a preference being recorded on the side: it is the
@@ -8918,7 +8947,18 @@
         await openWithObjective(goal, which);
         return;
       }
-      const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which });
+      const userStart = which === 'goal' && Boolean(goal);
+      if (userStart && (generating || CLF_DOM.generating() || goalBusy || nativeBusy || job?.busy ||
+          desktopInputBusy || pendingTools > 0 || !CLF_DOM.composerVisible() || CLF_DOM.hasComposerAttachments() ||
+          ((CLF_DOM.composerText() || '').trim() && (CLF_DOM.composerText() || '').trim() !== goal))) {
+        objectiveError = t('content_goal_start_busy', 'Finish the current turn and clear the composer before starting a new goal.');
+        return;
+      }
+      const targetEpoch = epoch;
+      const onTarget = () => alive && epoch === targetEpoch && conversationId === where.id && CLF_DOM.conversationId() === where.id;
+      const reply = await ask({ type: 'goal_objective', conversationId: where.id, text: goal, mode: which,
+        ...(userStart ? { userStart: true } : {}) });
+      if (!onTarget()) return;
       if (!reply || reply.ok !== true) {
         objectiveError = replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer');
         return;
@@ -8936,7 +8976,33 @@
       menuEditing = false;
       menuDraft = '';
       if (!stored) return;
-      // A chat that is idle right now would otherwise sit on its new goal until ChatGPT
+      if (userStart) {
+        // The text typed in the editor is the first question, not a request for the
+        // helper to invent one from this chat's previous answer. The server has already
+        // retired the old ticket and fenced replies from turns that started before Save.
+        goalDraft = null;
+        goalOwedTurn = null;
+        goalTurnId = null;
+        goalTicketId = null;
+        goalConfig = { ...goalConfig, draft: null, pending: null };
+        closeMenu();
+        const idle = () => onTarget() && !generating && !CLF_DOM.generating() && !goalBusy &&
+          !nativeBusy && !job?.busy && !desktopInputBusy && pendingTools === 0 && !CLF_DOM.hasComposerAttachments();
+        if (!idle() || !CLF_DOM.insertPrompt(stored, false)) {
+          setGoalPhase('sending', t('content_goal_start_busy', 'Finish the current turn and clear the composer before starting a new goal.'));
+          return;
+        }
+        const prepared = CLF_DOM.captureComposerDraft(CLF_DOM.composerText() || '', onTarget);
+        setGoalPhase('sending');
+        const sent = await sendSubmittedText(() => idle() && prepared.current(), true, current => {
+          if (!current()) return false;
+          rememberUserSend(true);
+          return true;
+        }, null, matchesSubmittedUser, null, null, currentCoreMention(), null, false, onTarget);
+        if (onTarget()) setGoalPhase(sent ? '' : 'sending', sent ? '' : t('content_goal_send_failed', 'ChatGPT would not send the message'));
+        return;
+      }
+      // Loop retains its explicit start-from-history behavior. A chat that is idle right now would otherwise sit on its new goal until ChatGPT
       // happened to finish a turn of its own — which, in a chat nobody is typing into, is
       // never. The turn key is the save, so a second save writes a second message and a
       // retried one does not.
@@ -9028,7 +9094,8 @@
     for (;;) {
       // The mode as well, because there is no chat yet to hold a switch: this request is the
       // only thing that knows which instruction the opening message is being written under.
-      reply = await ask({ type: 'goal_open', text: goal, mode: pendingObjectiveMode });
+      reply = pendingObjectiveMode === 'goal' ? { ok: true, data: { reply: goal } } :
+        await ask({ type: 'goal_open', text: goal, mode: pendingObjectiveMode });
       if (!current() || (reply && reply.ok === true) || !openRetryable(reply)) break;
       goalRetryWaitMs = openRetryWait(reply);
       setGoalPhase('retrying', replyError(reply) || t('content_app_did_not_answer_lower', 'the app did not answer'));
@@ -9076,7 +9143,7 @@
     // Programmatic sends do not reliably bubble the synthetic button click through the
     // document listener in every ChatGPT renderer. Mint the same receipt explicitly at the
     // irreversible boundary so the first user row can open its local generation.
-    rememberUserSend();
+    rememberUserSend(true);
     const openingSend = { text: opening, current: submittedSendLifetime(null, openingEpoch), accepted: false };
     const sendingTarget = () => pendingObjectiveSend === openingSend && openingSend.current() &&
       pendingObjective === goal && goalConfig?.enabled === true && pendingObjectiveMode === (mode === 'loop' ? 'loop' : 'goal');
@@ -11446,6 +11513,7 @@
   function goalUsable() {
     return Boolean(
       !desktopDecisionChat() &&
+        !(objectiveBusy && goalConfig?.mode !== 'loop') &&
         conversationId &&
         goalConfig &&
         // Either the standing switch, or this chat's own goal — unless this chat has moved its
@@ -15689,6 +15757,8 @@
       if (menuNode) menuNode.remove();
       menuNode = null;
       removeStagePanel();
+      accountSettingsPanel?.remove();
+      accountSettingsPanel = null;
       if (control && control.root) control.root.remove();
       control = null;
     } catch {

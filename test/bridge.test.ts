@@ -18235,6 +18235,35 @@ describe('the goal loop over the bridge', () => {
    * about one chat, at the moment it is made. So it arms the loop on its own: somebody who
    * has just written down the finish line should not then have to find a second switch.
    */
+  it('waits for a fresh turn after browser Goal activation instead of drafting from old history', async () => {
+    await pair();
+    const chat = 'cafe0099-0000-4000-8000-000000000099';
+    await saveConfig({ ...suiteConfig, goal: { ...suiteConfig.goal, enabled: false } });
+    const at = Date.now() - 1000;
+    await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time: at, text: 'old request', messageId: 'old-question' },
+      { kind: 'turn_start', time: at + 1, turnId: 'old-turn' },
+      { kind: 'turn_end', time: at + 2, turnId: 'old-turn', outcome: 'completed' },
+      { kind: 'assistant_message', time: at + 3, turnId: 'old-turn', messageId: 'old-answer', text: 'Old answer', final: true, state: 'final', goalEligible: true, activeNow: true }
+    ] } });
+    expect((await request('POST', '/settings', { body: { conversationId: chat, goal: true, userStart: true } })).status).toBe(200);
+    expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).toBeNull();
+    expect((await request('POST', '/goal/draft', { body: { conversationId: chat, turnId: 'old-turn' } })).status).toBe(409);
+    expect((await request('POST', '/goal/objective', { body: { conversationId: chat, text: 'new objective', mode: 'goal', userStart: true } })).status).toBe(200);
+    const goal = await import('../src/main/goal.js');
+    const session = await findSessionByConversation(chat);
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'old-turn')).toBe(false);
+    const now = Date.now() + 1;
+    await request('POST', '/events', { body: { conversationId: chat, events: [
+      { kind: 'user_message', time: now, text: 'new objective', messageId: 'new-question' },
+      { kind: 'turn_start', time: now + 1, turnId: 'new-turn' },
+      { kind: 'turn_end', time: now + 2, turnId: 'new-turn', outcome: 'completed' },
+      { kind: 'assistant_message', time: now + 3, turnId: 'new-turn', messageId: 'new-answer', text: 'New answer', final: true, state: 'final', goalEligible: true, activeNow: true }
+    ] } });
+    expect(await goal.goalSourceAfterUserStart(session!.id, chat, 'new-turn')).toBe(true);
+    expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.pending).not.toBeNull();
+  });
+
   it('arms the loop for one chat from its own goal, with the standing switch off', async () => {
     await pair();
     const chat = 'cafe0021-0000-4000-8000-000000000021';
